@@ -4,6 +4,7 @@ import { ChevronRight, Settings, Smartphone } from 'lucide-react';
 import { Link, useNavigate } from 'react-router-dom';
 import { Capacitor } from '@capacitor/core';
 import { PageHeader } from '@/components/PageHeader';
+import { WotContentFilterSection } from '@/components/WotContentFilterSection';
 import { useCurrentUser } from '@/hooks/useCurrentUser';
 import { useAppContext } from '@/hooks/useAppContext';
 import { IntroImage } from '@/components/IntroImage';
@@ -24,6 +25,13 @@ interface SettingsSection {
 }
 
 const settingsSections: SettingsSection[] = [
+  {
+    id: 'content-filter',
+    label: 'Content filter',
+    description: 'Web of Trust: hide spam posts and collapse strangers in replies',
+    illustration: '/mute-intro.png',
+    path: '/settings/content',
+  },
   {
     id: 'privacy',
     label: 'Privacy & Publishing',
@@ -68,7 +76,13 @@ const settingsSections: SettingsSection[] = [
     description: 'Relays and file upload servers',
     illustration: '/relay-intro.png',
     path: '/settings/network',
-    requiresAuth: true,
+  },
+  {
+    id: 'mesh',
+    label: 'Mesh Networks',
+    description: 'Reach relays over an encrypted mesh',
+    illustration: '/relay-intro.png',
+    path: '/settings/mesh',
   },
   {
     id: 'notifications',
@@ -185,28 +199,34 @@ export function SettingsPage() {
         </div>
       )}
 
+      {/* Content filter — the anti-spam switch, first thing in Settings. */}
+      <div className="px-4 pb-4">
+        <WotContentFilterSection />
+      </div>
+
       {/* Settings menu */}
       <div className="px-4">
         {visibleSections.map((section, i) => {
           return (
             <div key={section.id}>
-              <div
-                className="flex items-center gap-4 px-3 py-2 my-1 cursor-pointer rounded-xl transition-colors hover:bg-muted/60 active:bg-muted/80 group"
+              <button
+                type="button"
+                className="flex w-full items-center gap-4 px-3 py-2 my-1 text-left cursor-pointer rounded-xl transition-colors hover:bg-muted/60 active:bg-muted/80 group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/60"
                 onClick={() => navigate(section.path)}
               >
-                <div className="flex items-center justify-center size-20 shrink-0">
+                <span className="flex items-center justify-center size-20 shrink-0">
                   {section.illustration && (
                     <IntroImage src={section.illustration} size="w-22" />
                   )}
-                </div>
-                <div className="flex-1 min-w-0">
-                  <p className="text-sm font-semibold">{section.label}</p>
-                  <p className="text-xs text-muted-foreground mt-0.5">
+                </span>
+                <span className="flex min-w-0 flex-1 flex-col">
+                  <span className="text-sm font-semibold">{section.label}</span>
+                  <span className="mt-0.5 text-xs text-muted-foreground">
                     {section.description}
-                  </p>
-                </div>
+                  </span>
+                </span>
                 <ChevronRight className="size-4 text-primary/40 shrink-0 group-hover:text-primary/70 transition-colors" strokeWidth={4} />
-              </div>
+              </button>
               {i < visibleSections.length - 1 && (
                 <div className="mx-6 h-px bg-primary/10" />
               )}

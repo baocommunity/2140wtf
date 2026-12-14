@@ -11,8 +11,9 @@
 
 import type { NostrEvent } from '@nostrify/nostrify';
 
-import { type BaoMarket, BAO_MARKET_KIND } from '@/lib/baoMarketParser';
-import { baoNetworkEndpoints, getBaoNetwork } from '@/lib/baoNetwork';
+import { type BaoMarket, BAO_MARKET_KIND, parseBaoPoolModel } from '@/lib/baoMarketParser';
+import { toMarketEndSeconds } from '@/lib/marketEnd';
+import { baoNetworkEndpoints, getBaoNetwork, type BaoNetworkId } from '@/lib/baoNetwork';
 
 export const BAO_PUBLIC_API_BASE = 'https://relay.bao.network/bao-api/v1';
 
@@ -22,17 +23,41 @@ export function baoPublicApiBase(): string {
 }
 
 /**
- * Primary API base. There is no local API: dev and deployed builds alike talk
- * to the public bao.markets API. Deployed builds try the same-origin proxy
- * first and fall back to the public host inside baoApiFetch; the env var
- * remains as an explicit override.
+ * Resolve the primary API base for a network and browser origin.
+ *
+ * Vite dev (5173) and preview (3500) serve the app from localhost or
+ * 127.0.0.1. Neither BAO API CORS-allows both of those origins — demo allows
+ * only `localhost`, testnet allows neither — so local builds go through the
+ * same-origin proxy in vite.config.ts. Deployed builds call the public host
+ * directly: BAO now serves `Access-Control-Allow-Origin: *` on public reads,
+ * and 2140.wtf has no same-origin /bao-api proxy to rely on.
+ *
+ * Exported so the origin/network matrix is testable without stubbing window.
  */
-function baoPrimaryApiBase(): string {
-  if (getBaoNetwork() === 'testnet') return baoPublicApiBase();
+export function resolveBaoApiBase(
+  network: BaoNetworkId,
+  hostname: string | undefined,
+  port: string,
+): string {
+  // An explicit override wins everywhere (local dev, preview and deployed),
+  // including testnet — it is how a developer points the client at a private
+  // API. Previously the local-proxy/testnet branches returned first.
   const fromEnv = (import.meta.env.VITE_BAO_FUNDRAISING_API_URL as string | undefined)?.replace(/\/+$/, '');
   if (fromEnv) return `${fromEnv}/v1`;
-  if (import.meta.env.DEV) return BAO_PUBLIC_API_BASE;
-  return '/bao-api/v1';
+
+  const endpoints = baoNetworkEndpoints(network);
+  if ((hostname === 'localhost' || hostname === '127.0.0.1') && (port === '5173' || port === '3500')) {
+    return endpoints.apiLocal;
+  }
+  // Deployed builds used to try the same-origin /bao-api/v1 proxy first;
+  // GitHub Pages has no such route, so every load paid a 404 before falling
+  // back. Reads are CORS-open now, so go straight to the public host.
+  return endpoints.api;
+}
+
+function baoPrimaryApiBase(): string {
+  if (typeof window === 'undefined') return resolveBaoApiBase('demo', undefined, '');
+  return resolveBaoApiBase(getBaoNetwork(), window.location.hostname, window.location.port);
 }
 
 export interface ApiOutcome {
@@ -94,23 +119,27 @@ export function apiMarketToBaoMarket(api: ApiMarket): BaoMarket {
       api.type === 'categorical' || api.type === 'scalar'
         ? api.type
         : 'binary',
-    endTime: typeof api.end_date === 'number' && Number.isFinite(api.end_date) ? api.end_date : 0,
+    endTime: toMarketEndSeconds(api.end_date),
     createdAt: api.created_at,
     // ₿AO Fund milestone markets settle through the fund API — the SMJ
     // service keeps no pool for them (every /smj/:id probe returns 404), so
     // the API's `smj` flag must not route them into parimutuel-odds lookups.
     // Verified live: 18/18 `bao-fund` markets 404 the SMJ endpoint while
     // every other SMJ-flagged market returns 200.
+    //
+    // Prefer the explicit `pool_model` (testnet ships smj/amm/dlc/bilateral)
+    // over the boolean `smj` flag so a DLC row is not mis-routed to /smj/:id.
     poolModel:
-      api.category.toLowerCase() !== 'bao-fund' && (api.smj || api.pool_model === 'smj')
-        ? 'smj'
-        : api.pool_model === 'amm'
-          ? 'amm'
-          : undefined,
+      api.category.toLowerCase() === 'bao-fund'
+        ? undefined
+        : (parseBaoPoolModel(api.pool_model) ?? (api.smj ? 'smj' : undefined)),
     paymentRails: Array.isArray(api.payment_rails) ? api.payment_rails : undefined,
     totalVolumeSats: finiteNonNegative(api.total_volume),
     tradeCount: finiteNonNegative(api.trade_count),
     liquiditySats: finiteNonNegative(api.liquidity),
+    // API rows carry live prices. SMJ rows with no funded pool override this
+    // downstream once the pool endpoint confirms there is no distribution.
+    oddsAvailable: true,
     outcomes: api.outcomes.map((o) => ({
       id: o.id,
       label: o.label,
@@ -200,6 +229,19 @@ export function resetBaoApiCircuit(): void {
 }
 
 /**
+ * Per-request ceiling for the markets API. A stalled socket used to leave the
+ * query pending forever (react-query cannot re-run an in-flight request), so
+ * the widget/page showed one frozen frame. Combined with the caller's signal
+ * so navigation still cancels immediately.
+ */
+const API_REQUEST_TIMEOUT_MS = 15_000;
+
+function withRequestTimeout(signal?: AbortSignal): AbortSignal {
+  const timeout = AbortSignal.timeout(API_REQUEST_TIMEOUT_MS);
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+}
+
+/**
  * Fetch a URL from the proxied API first, falling back to the public host
  * when the proxy is missing or returns a non-JSON response (dev server
  * without the proxy configured, etc).
@@ -209,27 +251,43 @@ export async function baoApiFetch(path: string, signal?: AbortSignal): Promise<R
     throw new Error('BAO markets API is temporarily unavailable');
   }
 
+  const requestSignal = withRequestTimeout(signal);
   const proxiedPath = `${baoPrimaryApiBase()}${path}`;
   const publicPath = `${baoPublicApiBase()}${path}`;
+  // In deployed builds both resolve to the public host; retrying the identical
+  // URL during an outage doubles load on a rate-limited API for no benefit.
+  const canFallback = proxiedPath !== publicPath;
 
   let res: Response;
   try {
-    try {
-      res = await fetch(proxiedPath, { signal });
-      const contentType = res.headers.get('content-type') ?? '';
-      if (!res.ok || !contentType.includes('application/json')) {
-        res = await fetch(publicPath, { signal });
-      }
-    } catch {
-      res = await fetch(publicPath, { signal });
+    res = await fetch(proxiedPath, { signal: requestSignal });
+    const contentType = res.headers.get('content-type') ?? '';
+    if (canFallback && (!res.ok || !contentType.includes('application/json'))) {
+      res = await fetch(publicPath, { signal: requestSignal });
     }
-  } catch {
-    recordFailure();
-    throw new Error('BAO markets API unreachable');
+  } catch (error) {
+    // React Query aborts on unmount/navigation. That is not an API outage:
+    // recording it opened the breaker after three quick navigations and
+    // blanked every market surface for 60s.
+    if (signal?.aborted) throw error;
+    if (!canFallback) {
+      recordFailure();
+      throw new Error('BAO markets API unreachable');
+    }
+    try {
+      res = await fetch(publicPath, { signal: requestSignal });
+    } catch (fallbackError) {
+      if (signal?.aborted) throw fallbackError;
+      recordFailure();
+      throw new Error('BAO markets API unreachable');
+    }
   }
 
   if (!res.ok) {
-    recordFailure();
+    // Expected 404s (removed market, wrong-network id) are not outages. Only
+    // 5xx should open the breaker; otherwise three normal misses blank every
+    // BAO surface for 60s.
+    if (res.status >= 500) recordFailure();
     throw new Error(`BAO markets API returned ${res.status}`);
   }
 
@@ -240,35 +298,42 @@ export async function baoApiFetch(path: string, signal?: AbortSignal): Promise<R
 /**
  * Fetch a path from BOTH the primary and public bases in parallel (when they
  * differ), returning every ok+JSON response. Used for collection endpoints
- * where the local dev API and the public API hold different rows (the local
- * dev DB only has e2e test markets; production has the full catalog).
+ * where a separately configured primary API and the public API hold different
+ * rows (e.g. a local dev DB with e2e test markets).
+ *
+ * The public URL is always a fallback: if the app is served on a local origin
+ * by anything that is not Vite, `/bao-api-demo/*` answers HTML/404 and the
+ * catalogue must still come from the public host.
  */
 export async function baoApiFetchAll(path: string, signal?: AbortSignal): Promise<Response[]> {
   if (isCircuitOpen()) return [];
 
+  const requestSignal = withRequestTimeout(signal);
   const primary = `${baoPrimaryApiBase()}${path}`;
   const publicUrl = `${baoPublicApiBase()}${path}`;
 
-  const tryFetch = async (url: string): Promise<Response | null> => {
+  const tryFetch = async (url: string): Promise<{ res: Response | null; networkError: boolean }> => {
     try {
-      const res = await fetch(url, { signal });
+      const res = await fetch(url, { signal: requestSignal });
       const contentType = res.headers.get('content-type') ?? '';
-      return res.ok && contentType.includes('application/json') ? res : null;
+      return { res: res.ok && contentType.includes('application/json') ? res : null, networkError: false };
     } catch {
-      return null;
+      // A caller abort is a navigation, not an outage.
+      return { res: null, networkError: !signal?.aborted };
     }
   };
 
   const urls = primary === publicUrl ? [primary] : [primary, publicUrl];
-  const results = await Promise.all(urls.map(tryFetch));
-  const okResults = results.filter((r): r is Response => r !== null);
+  const attempts = await Promise.all(urls.map(tryFetch));
+  const okResults = attempts.map((a) => a.res).filter((r): r is Response => r !== null);
 
   // Collection fetches are tolerant-by-design (empty array), but the breaker
-  // still needs to see failures so it can halt the flood on an outage.
-  if (okResults.length === 0) {
-    recordFailure();
-  } else {
+  // still needs to see real outages. A 404/HTML answer is a routing miss, not
+  // an outage, and must not open the breaker.
+  if (okResults.length > 0) {
     recordSuccess();
+  } else if (attempts.some((a) => a.networkError)) {
+    recordFailure();
   }
 
   return okResults;

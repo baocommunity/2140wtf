@@ -2,7 +2,7 @@
  * Relay-first bao.markets discovery.
  *
  * Kind-38000 market definition events are queried directly from
- * wss://relay.bao.network through the app's nostr pool, so market cards render
+ * wss://relay.bao.markets through the app's nostr pool, so market cards render
  * even when the bao.markets API is down. Live odds/charts still come from the
  * API (AMM state lives in the API database); the relay carries definitions.
  *
@@ -17,8 +17,13 @@ import type { NostrEvent } from "@nostrify/nostrify";
 import { parseBaoMarket, type BaoMarket, BAO_MARKET_KIND } from "@/lib/baoMarketParser";
 import { baoNetworkEndpoints, getBaoNetwork } from "@/lib/baoNetwork";
 
-/** Relay that carries the canonical kind-38000 market definitions (demo). */
-export const BAO_MARKETS_RELAY = "wss://relay.bao.network";
+/**
+ * Relay that carries the canonical kind-38000 market definitions (demo).
+ *
+ * `relay.bao.markets` is the canonical host; the dotted `bao.network` names
+ * are aliases that have lapsed before. Same strfry relay, same NIP-11 pubkey.
+ */
+export const BAO_MARKETS_RELAY = "wss://relay.bao.markets";
 
 /** Relay for the selected network. */
 export function baoMarketsRelay(): string {
@@ -70,8 +75,9 @@ function countOutcomes(...sources: unknown[]): number {
  * callers drop those events silently.
  *
  * Required: `d` id, `c`/`category`, `n`/`network` matching the app network,
- * a numeric `end` tag, a title (tag, `data` tag JSON, or content JSON), and
- * at least two outcomes (`outcome` tags or a `data`/content outcomes array).
+ * an optional numeric `end` tag (absent/0 = no end date), a title (tag,
+ * `data` tag JSON, or content JSON), and at least two outcomes (`outcome`
+ * tags or a `data`/content outcomes array).
  */
 export function isValidBaoRelayMarketEvent(
   event: NostrEvent,
@@ -89,7 +95,8 @@ export function isValidBaoRelayMarketEvent(
   if (!category || !category.trim()) return false;
 
   const end = getTag(event, "end");
-  if (!end || !/^\d+$/.test(end.trim())) return false;
+  // No end time is valid: open-ended markets are stored as absent or "0".
+  if (end && end.trim() && !/^\d+$/.test(end.trim())) return false;
 
   const data = parseJsonObject(getTag(event, "data"));
   const content = parseJsonObject(event.content);
@@ -158,10 +165,21 @@ export interface RelayMergedMarket extends BaoMarket {
 }
 
 /**
- * Merge API markets with relay-discovered markets for display. The API wins
- * on conflicts (it carries live odds/status); relay-only markets appear with
- * `viaRelay`/`oddsAvailable: false` so the UI can badge them and hide
- * misleading uniform placeholder probabilities.
+ * Merge API markets with relay-discovered markets for display.
+ *
+ * The API is authoritative whenever it answered: a market definition on the
+ * relay says nothing about whether the market is still tradable, because
+ * kind-38000 events carry no `status` and are never updated when a market is
+ * resolved or rejected. Verified live on the public testnet: relay-only rows
+ * that the page showed as open markets ("Vol —", "— trades", but still
+ * offering Buy buttons) were `status: "pending"` or `"resolved"` in the API,
+ * and the API's `status=active` list correctly omitted them. Re-adding them
+ * from the relay resurrected settled markets as tradable — and padded the
+ * grid with cards that have no odds, volume or trades.
+ *
+ * So relay-only markets are a FALLBACK, used only when the API returned
+ * nothing at all (outage). `viaRelay`/`oddsAvailable: false` still mark them
+ * so the UI can badge them and hide the placeholder probabilities.
  */
 export function mergeApiAndRelayMarkets(
   apiMarkets: BaoMarket[],
@@ -173,9 +191,13 @@ export function mergeApiAndRelayMarkets(
     byId.set(market.marketId, { ...market, viaRelay: false, oddsAvailable: true });
   }
 
+  // API answered: relay definitions cannot contradict it (see the note above).
+  if (apiMarkets.length > 0) {
+    return Array.from(byId.values()).sort((a, b) => b.createdAt - a.createdAt);
+  }
+
   for (const market of relayMarkets) {
     const existing = byId.get(market.marketId);
-    if (existing && !existing.viaRelay) continue; // API wins on conflicts.
     if (existing && existing.createdAt >= market.createdAt) continue;
     byId.set(market.marketId, { ...market, viaRelay: true, oddsAvailable: false });
   }

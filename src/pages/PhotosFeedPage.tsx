@@ -28,6 +28,7 @@ import { useCurrentUser } from "@/hooks/useCurrentUser";
 import { useFeed } from "@/hooks/useFeed";
 import { useFeedTab } from "@/hooks/useFeedTab";
 import { useInfiniteScroll } from "@/hooks/useInfiniteScroll";
+import { useIsOnline } from "@/hooks/useIsOnline";
 import { useMuteList } from "@/hooks/useMuteList";
 import { usePageRefresh } from "@/hooks/usePageRefresh";
 import { useInfiniteHotFeed } from "@/hooks/useTrending";
@@ -50,6 +51,7 @@ export function PhotosFeedPage() {
   const { user } = useCurrentUser();
   const { muteItems } = useMuteList();
   const [composeOpen, setComposeOpen] = useState(false);
+  const isOnline = useIsOnline();
 
   const [activeTab, setActiveTab] = useFeedTab<FeedTab>("photos", [
     "follows",
@@ -80,6 +82,10 @@ export function PhotosFeedPage() {
     fetchNextPage,
     hasNextPage,
     isFetchingNextPage,
+    isFetching,
+    isError,
+    isFetchNextPageError,
+    refetch,
   } = activeQuery;
 
   const { scrollRef } = useInfiniteScroll({
@@ -87,6 +93,8 @@ export function PhotosFeedPage() {
     isFetchingNextPage,
     fetchNextPage,
     pageCount: rawData?.pages?.length,
+    isError,
+    isFetchNextPageError,
   });
 
   const handleRefresh = usePageRefresh(['feed']);
@@ -101,7 +109,9 @@ export function PhotosFeedPage() {
         ? (rawData.pages as unknown as { items: FeedItem[] }[])
             .flatMap((p) => p.items)
             .map((item) => item.event)
-        : (rawData.pages as unknown as NostrEvent[][]).flat();
+        : (rawData.pages as unknown as { events: NostrEvent[] }[]).flatMap(
+            (p) => p.events,
+          );
 
     return events.filter((event) => {
       if (seen.has(event.id)) return false;
@@ -113,6 +123,14 @@ export function PhotosFeedPage() {
   }, [rawData?.pages, muteItems, activeTab]);
 
   const showSkeleton = isPending || (isLoading && !rawData);
+
+  // Every loaded page of the active query timed out before any relay answered:
+  // an empty grid means "the read failed", not "no photos exist".
+  const relayUnreachable =
+    !!rawData?.pages?.length &&
+    (rawData.pages as { relayReachable?: boolean }[]).every(
+      (page) => page.relayReachable === false,
+    );
 
   return (
     <>
@@ -145,16 +163,42 @@ export function PhotosFeedPage() {
           {showSkeleton ? (
             <MediaCollageSkeleton count={15} />
           ) : photoEvents.length === 0 ? (
-            <FeedEmptyState
-              message={
-                activeTab === "follows"
-                  ? "No photos yet. Follow some photographers to see their photos here."
-                  : "No photos found. Check your relay connections or come back soon."
-              }
-              onSwitchToGlobal={
-                activeTab === "follows" ? () => setActiveTab("global") : undefined
-              }
-            />
+            isError ? (
+              <FeedEmptyState
+                message="Something went wrong loading photos."
+                onRetry={() => refetch()}
+                isRetrying={isFetching}
+                isOffline={!isOnline}
+                onSwitchToGlobal={
+                  activeTab === "follows" ? () => setActiveTab("global") : undefined
+                }
+              />
+            ) : relayUnreachable ? (
+              <FeedEmptyState
+                message={
+                  activeTab === "follows"
+                    ? "Couldn't reach any relay, so photos from people you follow didn't load. This may not mean there are none."
+                    : "Couldn't reach any relay, so photos didn't load. This may not mean there are none."
+                }
+                onRetry={() => refetch()}
+                isRetrying={isFetching}
+                isOffline={!isOnline}
+                onSwitchToGlobal={
+                  activeTab === "follows" ? () => setActiveTab("global") : undefined
+                }
+              />
+            ) : (
+              <FeedEmptyState
+                message={
+                  activeTab === "follows"
+                    ? "No photos yet. Follow some photographers to see their photos here."
+                    : "No photos found. Check your relay connections or come back soon."
+                }
+                onSwitchToGlobal={
+                  activeTab === "follows" ? () => setActiveTab("global") : undefined
+                }
+              />
+            )
           ) : (
             <>
               <MediaCollage

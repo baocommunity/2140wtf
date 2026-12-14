@@ -1,17 +1,22 @@
 import type { RelayMetadata } from '@/contexts/AppContext';
 
-/** Relay used for NIP-50 search, trending, and streaming queries. */
-export const APP_SEARCH_RELAY = 'wss://relay.ditto.pub/';
+/**
+ * Relay used for NIP-50 search, trending, and streaming queries.
+ *
+ * `wss://relay.ditto.pub` answered 502 on 2026-12-06 and relay.nostr.band
+ * stopped completing handshakes, so both were removed from the search set.
+ * dreamith and snort both answer NIP-50 `search` today.
+ */
+export const APP_SEARCH_RELAY = 'wss://relay.dreamith.to/';
 
 /** All 2140.wtf relays used for search, trending, and streaming queries. */
 export const APP_SEARCH_RELAYS: string[] = [
-  'wss://relay.ditto.pub/',
   'wss://relay.dreamith.to/',
+  'wss://relay.snort.social/',
 ];
 
 /** Relays used for the curated 2140.wtf account feed. */
 export const APP_CURATED_FEED_RELAYS: string[] = [
-  'wss://relay.ditto.pub/',
   'wss://relay.dreamith.to/',
   'wss://relay.primal.net/',
   'wss://nos.lol/',
@@ -26,6 +31,18 @@ export const APP_CURATED_FEED_RELAYS: string[] = [
 export const ZAPSTORE_RELAY = 'wss://relay.zapstore.dev/';
 
 /**
+ * Well-known public relays that LNURL servers commonly publish kind-9735 zap
+ * receipts to, merged into the zap request's relay hints and the receipt
+ * listener. Dead hosts here cost every zap a timeout.
+ */
+export const ZAP_RECEIPT_FALLBACK_RELAYS = [
+  'wss://nos.lol',
+  'wss://relay.primal.net',
+  'wss://relay.dreamith.to',
+  'wss://relay.snort.social',
+];
+
+/**
  * Extended relay set for NIP-99 classified listings (kind 30402).
  *
  * Marketplace listings are published to a mix of general relays, BAO's
@@ -34,7 +51,6 @@ export const ZAPSTORE_RELAY = 'wss://relay.zapstore.dev/';
  * feed the best chance of surfacing active offers.
  */
 export const NIP99_RELAYS: string[] = [
-  'wss://relay.ditto.pub',
   'wss://relay.dreamith.to',
   'wss://relay.noswhere.com',
   'wss://antiprimal.net',
@@ -67,14 +83,13 @@ function normalizeUrl(url: string): string {
  * App default relays that are used as a fallback when the user has no NIP-65 relay list,
  * and can be optionally combined with user relays.
  *
- * NOTE: BAO's relay (wss://relay.bao.network) is deliberately NOT an app
+ * NOTE: BAO's relay (wss://relay.bao.markets) is deliberately NOT an app
  * default — the app runs on public relays. ₿AO features that need BAO
  * infrastructure (markets, court, treasury Nutzap info) connect to it
  * explicitly from their own modules.
  */
 export const APP_RELAYS: RelayMetadata = {
   relays: [
-    { url: 'wss://relay.ditto.pub/', read: true, write: true },
     { url: 'wss://relay.dreamith.to/', read: true, write: true },
     { url: 'wss://relay.primal.net/', read: false, write: true },
     { url: 'wss://nos.lol/', read: true, write: false },

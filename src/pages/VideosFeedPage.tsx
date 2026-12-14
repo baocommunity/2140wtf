@@ -40,6 +40,7 @@ import { useAuthor } from "@/hooks/useAuthor";
 import { useCurrentUser } from "@/hooks/useCurrentUser";
 import { useFeed } from "@/hooks/useFeed";
 import { useFollowList } from "@/hooks/useFollowActions";
+import { useIsOnline } from "@/hooks/useIsOnline";
 import { useMuteList } from "@/hooks/useMuteList";
 import { useMutedAuthorFilter } from "@/hooks/useMutedAuthorFilter";
 import { useOpenPost } from "@/hooks/useOpenPost";
@@ -54,7 +55,7 @@ import { getDisplayName } from "@/lib/getDisplayName";
 import { isEventMuted } from "@/lib/muteHelpers";
 import { sidebarItemIcon } from "@/lib/sidebarItems";
 import { getEffectiveStreamStatus } from "@/lib/streamStatus";
-import { timeAgo } from "@/lib/timeAgo";
+import { timeAgo, useNow } from "@/lib/timeAgo";
 import { cn } from "@/lib/utils";
 import { SafeImage } from "@/components/SafeImage";
 import { sanitizeUrl } from "@/lib/sanitizeUrl";
@@ -119,6 +120,7 @@ function fmtDuration(s: string | undefined): string | undefined {
 // ── Video grid card (kind 21) — YouTube-style ────────────────────────────────
 
 function VideoGridCard({ event }: { event: NostrEvent }) {
+  const now = useNow();
   const {
     url,
     thumbnail: imetaThumb,
@@ -217,7 +219,7 @@ function VideoGridCard({ event }: { event: NostrEvent }) {
               </Link>
             )}
             <p className="text-[11px] text-muted-foreground">
-              {timeAgo(event.created_at)}
+              {timeAgo(event.created_at, now)}
             </p>
           </div>
         </div>
@@ -736,6 +738,7 @@ export function VideosFeedPage() {
   // Follows is opt-in per visit (user ? "follows" : "global" would remember
   // the last tab via useFeedTab's localStorage; we deliberately bypass it).
   const [feedTab, setFeedTab] = useState<FeedTab>("global");
+  const isOnline = useIsOnline();
 
   useSeoMeta({
     title: `Videos | ${config.appName}`,
@@ -766,7 +769,14 @@ export function VideosFeedPage() {
   );
 
   const activeQuery = feedTab === "follows" ? followsQuery : globalQuery;
-  const { data: rawData, isPending, isLoading } = activeQuery;
+  const { data: rawData, isPending, isLoading, isFetching, isError, refetch } =
+    activeQuery;
+
+  // NOTE: `isFetchNextPageError` is intentionally not consumed here. This page
+  // never calls `fetchNextPage` and does not use `useInfiniteScroll`, so a
+  // next-page fetch cannot be triggered (and therefore cannot fail). If
+  // pagination is added later, thread `isFetchNextPageError`/`isError` into
+  // `useInfiniteScroll` (see src/components/Feed.tsx) before wiring a sentinel.
 
   const videoEvents = useMemo(() => {
     if (!rawData?.pages) return [];
@@ -777,7 +787,9 @@ export function VideosFeedPage() {
         ? (rawData.pages as unknown as { items: FeedItem[] }[])
             .flatMap((p) => p.items)
             .map((item) => item.event)
-        : (rawData.pages as unknown as NostrEvent[][]).flat();
+        : (rawData.pages as unknown as { events: NostrEvent[] }[]).flatMap(
+            (p) => p.events,
+          );
 
     const hideCW = config.contentWarningPolicy === "hide";
 
@@ -810,6 +822,15 @@ export function VideosFeedPage() {
     : normalVideos.slice(0, initialVideoCount);
 
   const showSkeleton = isPending || (isLoading && !rawData);
+
+  // Every loaded page of the active query timed out before any relay answered:
+  // an empty list means "the read failed", not "no videos exist". A single
+  // reachable page (or any loaded video) keeps the genuine empty state.
+  const relayUnreachable =
+    !!rawData?.pages?.length &&
+    (rawData.pages as { relayReachable?: boolean }[]).every(
+      (page) => page.relayReachable === false,
+    );
 
   const handleRefresh = usePageRefresh(['feed']);
 
@@ -866,16 +887,46 @@ export function VideosFeedPage() {
             </div>
           </div>
         ) : videoEvents.length === 0 ? (
-          <FeedEmptyState
-            message={
-              feedTab === "follows"
-                ? "No videos yet. Follow some creators to see their videos here."
-                : "No videos found. Check your relay connections or come back soon."
-            }
-            onSwitchToGlobal={
-              feedTab === "follows" ? () => setFeedTab("global") : undefined
-            }
-          />
+          isError ? (
+            <FeedEmptyState
+              message={
+                feedTab === "follows"
+                  ? "Something went wrong loading videos from people you follow."
+                  : "Something went wrong loading videos."
+              }
+              onRetry={() => refetch()}
+              isRetrying={isFetching}
+              isOffline={!isOnline}
+              onSwitchToGlobal={
+                feedTab === "follows" ? () => setFeedTab("global") : undefined
+              }
+            />
+          ) : relayUnreachable ? (
+            <FeedEmptyState
+              message={
+                feedTab === "follows"
+                  ? "Couldn't reach any relay, so videos from people you follow didn't load. This may not mean there are none."
+                  : "Couldn't reach any relay, so videos didn't load. This may not mean there are none."
+              }
+              onRetry={() => refetch()}
+              isRetrying={isFetching}
+              isOffline={!isOnline}
+              onSwitchToGlobal={
+                feedTab === "follows" ? () => setFeedTab("global") : undefined
+              }
+            />
+          ) : (
+            <FeedEmptyState
+              message={
+                feedTab === "follows"
+                  ? "No videos yet. Follow some creators to see their videos here."
+                  : "No videos found. Check your relay connections or come back soon."
+              }
+              onSwitchToGlobal={
+                feedTab === "follows" ? () => setFeedTab("global") : undefined
+              }
+            />
+          )
         ) : (
           <div className="pt-3 pb-8">
             {/* Normal videos — 2-column grid */}

@@ -5,26 +5,49 @@
  *
  * ADR-001 Panel B: juror stakes / challenger bonds are locked in a Liquid
  * P2WSH M-of-N CHECKMULTISIG (script-enforced threshold), with a Taproot
- * variant for the single-oracle judge path
- * (`<winner> CHECKSIGVERIFY <oracle> CHECKSIG`, paper §6.1) and a timelock
+ * judge path (`<winner> CHECKSIGVERIFY <judge> CHECKSIG`) and a timelock
  * refund leaf. The court's RedistributionPlan decides WHICH branch to spend;
  * this module builds the script trees, addresses, and transaction skeletons -
  * pure math, no keys, no node access.
  *
- * The script does NOT read the tally (ADR-001 negative): enforcement is
- * economic - the court signs the branch matching its verdict, hosts execute.
+ * Two judge-leaf builders exist and they are NOT interchangeable:
  *
- * @see docs/SETTLEMENT-RAILS-PLAN.md (status internal)
+ *  - `buildCourtJudgeLeaf({winnerXOnly, groupXOnly})` - the **settlement
+ *    binding** for a FROST/cohort judge: the slot holds the standing cohort
+ *    key and that key signs the SPEND's taproot sighash in a second signing
+ *    session. Correct for markets whose judge is a threshold group.
+ *  - `buildTaprootLeaves({winnerXOnly, oracleXOnly, …})` - the legacy
+ *    single-oracle builder (kept byte-compatible). It serializes the identical
+ *    script shape; it does NOT assert which key belongs in the slot.
+ *
+ * The script does NOT read the tally (ADR-001 negative): enforcement is
+ * economic - the judge signs the branch matching its verdict, hosts execute.
+ * The full analysis of what that means for FROST (three candidate bindings,
+ * what is cryptographic vs procedural, and the cohort-lifetime rule) is
+ * `docs/SETTLEMENT-BINDING.md`.
+ *
+ * @see docs/SETTLEMENT-RAILS.md
  * @see ADR-001 (docs/architecture/adr/001-juror-escrow-design.md in bao.markets)
  */
 
+import { CourtArgumentError, LiquidEscrowError } from './errors';
 import { sha256 } from '@noble/hashes/sha2.js';
-import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
+import { bytesToHex, hexToBytes as nobleHexToBytes } from '@noble/hashes/utils.js';
+
+/** Boundary-safe hex decode: malformed hex surfaces as CourtArgumentError
+ * (docs/FORMAL_INVARIANTS.md §15.3), never as the decoder's raw Error. */
+function hexToBytes(hex: string): Uint8Array {
+  try {
+    return nobleHexToBytes(hex);
+  } catch (cause) {
+    throw new CourtArgumentError('LIQUID_ARGUMENT', 'liquidEscrow: malformed hex string', { cause });
+  }
+}
 import { schnorr, secp256k1 } from '@noble/curves/secp256k1.js';
 
 const Point = secp256k1.Point;
 
-// ── Micro helpers: pushdata + bech32 (no external deps) ─────────────────────
+// -- Micro helpers: pushdata + bech32 (no external deps) ---------------------
 
 const textEncoder = new TextEncoder();
 
@@ -72,12 +95,16 @@ function concatBytes(...arrs: Uint8Array[]): Uint8Array {
 
 /** OP_N for 1..16 (0 is FALSE/empty). */
 function opN(n: number): number {
-  if (n < 1 || n > 16) throw new Error(`liquidEscrow: OP_N out of range ${n}`);
+  if (n < 1 || n > 16) throw new CourtArgumentError('LIQUID_ARGUMENT', `liquidEscrow: OP_N out of range ${n}`);
   return OP.OP_1 + (n - 1);
 }
 
-// ── Script trees ─────────────────────────────────────────────────────────────
+// -- Script trees -------------------------------------------------------------
 
+/**
+ * Parameters of the P2WSH M-of-N multisig lock: 1-15 compressed or x-only
+ * pubkeys and threshold `m` with 1 ≤ m ≤ n.
+ */
 export interface MultiSigParams {
   /** Compressed 33-byte or x-only 32-byte hex pubkeys, 1..15 of them. */
   readonly pubkeys: readonly string[];
@@ -92,13 +119,13 @@ export interface MultiSigParams {
 export function buildMultisigScript(params: MultiSigParams): string {
   const { pubkeys, threshold } = params;
   if (!Number.isInteger(threshold) || threshold < 1) {
-    throw new Error(`liquidEscrow: threshold must be >= 1, got ${threshold}`);
+    throw new CourtArgumentError('LIQUID_ARGUMENT', `liquidEscrow: threshold must be >= 1, got ${threshold}`);
   }
   if (pubkeys.length < threshold) {
-    throw new Error(`liquidEscrow: pubkey count ${pubkeys.length} < threshold ${threshold}`);
+    throw new CourtArgumentError('LIQUID_ARGUMENT', `liquidEscrow: pubkey count ${pubkeys.length} < threshold ${threshold}`);
   }
   if (pubkeys.length > 15) {
-    throw new Error('liquidEscrow: at most 15 pubkeys (16-ary limit)');
+    throw new CourtArgumentError('LIQUID_ARGUMENT', 'liquidEscrow: at most 15 pubkeys (16-ary limit)');
   }
   // normalize each pubkey to 33-byte compressed when x-only given
   const normalized: Uint8Array[] = pubkeys.map((pk) => {
@@ -108,7 +135,7 @@ export function buildMultisigScript(params: MultiSigParams): string {
       const point = pointFromXOnly(b);
       return hexToBytes(point.toHex(true)); // 33-byte compressed
     }
-    if (b.length !== 33) throw new Error(`liquidEscrow: pubkey length ${b.length}`);
+    if (b.length !== 33) throw new CourtArgumentError('LIQUID_ARGUMENT', `liquidEscrow: pubkey length ${b.length}`);
     return b;
   });
 
@@ -130,14 +157,21 @@ function pointFromXOnly(xOnly: Uint8Array): ReturnType<typeof Point.fromHex> {
       // wrong parity, try next
     }
   }
-  throw new Error('liquidEscrow: cannot lift x-only pubkey to curve point');
+  throw new LiquidEscrowError('LIQUID_STATE', 'liquidEscrow: cannot lift x-only pubkey to curve point');
 }
 
+/**
+ * Parameters of the taproot escrow tree (paper §6.1): winner key, oracle
+ * key, funder/refund key, and the refund CLTV locktime.
+ */
 export interface TaprootEscrowParams {
   /** Winner pubkey (32-byte x-only hex). */
   readonly winnerXOnly: string;
   /** Judge/oracle pubkey (32-byte x-only hex). */
   readonly oracleXOnly: string;
+  /** Funder/refund pubkey (32-byte x-only hex): the ONLY key that can spend
+   *  the CLTV refund leaf. Must be the depositor's key, never the oracle. */
+  readonly funderXOnly: string;
   /** Absolute locktime (block height) after which the funder can refund. */
   readonly refundLocktime: number;
 }
@@ -163,41 +197,151 @@ export function buildTaprootLeaves(params: TaprootEscrowParams): {
   const refundLeaf = bytesToHex(concatBytes(
     locktimePush,
     new Uint8Array([OP.OP_CHECKLOCKTIMEVERIFY, OP.OP_DROP]),
-    pushHex(params.oracleXOnly), // funder public key reused as refund signer
+    pushHex(params.funderXOnly),
     new Uint8Array([OP.CHECKSIG]),
   ));
   return { judgeLeaf, refundLeaf };
 }
 
-/** Encode a locktime as a minimal push (>= 0x80000000 → 5-byte little-endian, else 4-byte). */
-export function locktimeToPush(locktime: number): Uint8Array {
-  if (!Number.isInteger(locktime) || locktime < 0 || locktime > 0xffffffff) {
-    throw new Error(`liquidEscrow: invalid locktime ${locktime}`);
-  }
-  let bytes: Uint8Array;
-  if (locktime >= 0x80000000) {
-    // Time-based locktimes carry the high bit; script numbers are SIGNED
-    // little-endian, so a 4-byte push with the bit set would be negative and
-    // OP_CHECKLOCKTIMEVERIFY would always fail. Emit a positive 5-byte form.
-    bytes = new Uint8Array(5);
-    new DataView(bytes.buffer).setUint32(1, locktime, true);
-  } else if (locktime > 0) {
-    bytes = new Uint8Array(4);
-    const dv = new DataView(bytes.buffer);
-    dv.setUint32(0, locktime, true); // little-endian
-  } else {
-    bytes = new Uint8Array([0]);
-  }
-  return pushHex(bytesToHex(bytes));
+// -- Court (FROST / standing-cohort) judge leaf ------------------------------
+
+const XONLY_32 = /^[0-9a-f]{64}$/;
+
+/** Which message the judge leaf's second signature commits to. */
+export type JudgeLeafSecondSignature = 'taproot-sighash';
+
+export interface CourtJudgeLeafParams {
+  /** Winner / beneficiary pubkey (32-byte x-only hex) - signs the spend. */
+  readonly winnerXOnly: string;
+  /**
+   * The standing FROST cohort's group pubkey (32-byte x-only hex) - the key
+   * that must still be alive at resolution (see docs/SETTLEMENT-BINDING.md
+   * §3). NEVER a JIT per-dispute key: that key does not exist at lock time.
+   */
+  readonly groupXOnly: string;
 }
 
-// ── Address derivation ───────────────────────────────────────────────────────
+export interface CourtJudgeLeaf {
+  /** Leaf script serialization (hex). */
+  readonly script: string;
+  /** The binding this leaf realizes: cohort signs the SPEND, not the verdict. */
+  readonly binding: 'attested-spend';
+  /** The group signature is over the rail-native taproot sighash. */
+  readonly secondSignatureMessage: JudgeLeafSecondSignature;
+}
+
+/**
+ * Court judge leaf - the **attested-spend** settlement binding.
+ *
+ * Script (deliberately byte-identical in shape to the legacy single-oracle
+ * judge leaf):
+ *
+ *   L1 (judge path): `<winner> CHECKSIGVERIFY <group> CHECKSIG`
+ *
+ * The bytes do not change because the oracle slot already verified a
+ * transaction signature; what changes is the KEY CONTRACT this function
+ * enforces, and it is the contract the paper used to get wrong:
+ *
+ *  - the slot holds the STANDING COHORT key, pinned at market creation - a
+ *    key that can still sign when the dispute is resolved months later;
+ *  - the signature over that key is over the rail-native TAPROOT SIGHASH of
+ *    this exact spend - never over the Nostr attestation message
+ *    (`buildAttestationMessage`), which is a different message under a
+ *    different scheme context;
+ *  - the court attestation is the AUTHORISATION for opening the spend-signing
+ *    session, not the message that signature certifies. Binding the two is
+ *    procedural (both signatures exist; the attestation and the signed plan
+ *    are published together) - see the doc for what is and is not enforced
+ *    on-chain.
+ *
+ * Witness (bottom → top): `[groupSig, winnerSig, leafScript, controlBlock]`
+ * - the winner signs last so `CHECKSIGVERIFY` consumes it first.
+ *
+ * @throws if either key is not 32-byte lowercase hex, or if the group key
+ *   equals the winner key (one key holding both roles collapses the
+ *   conjunction to a single party - the exact overclaim this binding refuses).
+ */
+export function buildCourtJudgeLeaf(params: CourtJudgeLeafParams): CourtJudgeLeaf {
+  const winner = String(params.winnerXOnly ?? '').toLowerCase();
+  const group = String(params.groupXOnly ?? '').toLowerCase();
+  if (!XONLY_32.test(winner)) {
+    throw new Error('buildCourtJudgeLeaf: winnerXOnly must be 32-byte lowercase hex');
+  }
+  if (!XONLY_32.test(group)) {
+    throw new Error('buildCourtJudgeLeaf: groupXOnly must be 32-byte lowercase hex');
+  }
+  if (winner === group) {
+    throw new Error(
+      'buildCourtJudgeLeaf: the cohort group key must differ from the winner key '
+      + '(a shared key collapses the two-signature conjunction to one party)',
+    );
+  }
+  const script = bytesToHex(concatBytes(
+    pushHex(winner),
+    new Uint8Array([OP.CHECKSIGVERIFY]),
+    pushHex(group),
+    new Uint8Array([OP.CHECKSIG]),
+  ));
+  return Object.freeze({
+    script,
+    binding: 'attested-spend' as const,
+    secondSignatureMessage: 'taproot-sighash' as const,
+  });
+}
+
+/**
+ * Assert that a PERSISTED judge leaf is exactly the court leaf for
+ * `(winnerXOnly, groupXOnly)`.
+ *
+ * Hosts store the descriptor (leaf hex + keys) at market creation and re-read
+ * it at settlement. Exact-equality against the canonical serialization is the
+ * only safe check: a parser that merely *finds* the group key in the script
+ * would accept `<group> CHECKSIGVERIFY <group> CHECKSIG` (one key, two roles)
+ * or a leaf whose winner slot was swapped. Bytes in, bytes out, no parsing.
+ *
+ * @returns true when the serialized leaf is the canonical court leaf.
+ */
+export function isCourtJudgeLeaf(
+  scriptHex: string,
+  params: CourtJudgeLeafParams,
+): boolean {
+  try {
+    return String(scriptHex).toLowerCase() === buildCourtJudgeLeaf(params).script;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Encode a locktime as a MINIMAL signed script-number push. Tapscript
+ * (BIP-342) requires OP_CLTV arguments to be minimally encoded: trailing
+ * 0x00 bytes are rejected, and a 4-byte value with the high bit set needs an
+ * extra 0x00 so the signed interpretation stays positive (>= 0x80000000 is a
+ * Unix-time locktime).
+ */
+export function locktimeToPush(locktime: number): Uint8Array {
+  if (!Number.isInteger(locktime) || locktime < 0 || locktime > 0xffffffff) {
+    throw new CourtArgumentError('LIQUID_ARGUMENT', `liquidEscrow: invalid locktime ${locktime}`);
+  }
+  if (locktime === 0) return new Uint8Array([OP.FALSE]);
+  const bytes: number[] = [];
+  let remaining = locktime;
+  while (remaining > 0) {
+    bytes.push(remaining & 0xff);
+    remaining = Math.floor(remaining / 256);
+  }
+  // SIGNED little-endian: append 0x00 when the top byte's high bit is set.
+  if ((bytes[bytes.length - 1]! & 0x80) !== 0) bytes.push(0x00);
+  return pushHex(bytesToHex(Uint8Array.from(bytes)));
+}
+
+// -- Address derivation -------------------------------------------------------
 
 const CHARSET = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l';
 
 /** Convert 5-bit groups to characters. `bech32m` selects the v1 constant. */
 function encodeBech32(hrp: string, data: Uint8Array, limit: number, bech32m = false): string {
-  if (data.length > limit) throw new Error('bech32: data too long');
+  if (data.length > limit) throw new CourtArgumentError('LIQUID_ARGUMENT', 'bech32: data too long');
   const CONST = bech32m ? 0x2bc830a3 : 1;
   const gen = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
   // polymod over hrp-expanded || data || [0;6]
@@ -229,6 +373,9 @@ function polymodStep(pm: number, v: number, gen: readonly number[]): number {
   return p >>> 0;
 }
 
+/**
+ * Bech32/bech32m HRPs for one Liquid-style network (P2WSH + taproot).
+ */
 export interface LiquidNetworkParams {
   /** Human-readable part for P2WSH (e.g. 'tex' for Liquid testnet, 'tlb' signet-ish). */
   readonly p2wshHrp: string;
@@ -238,6 +385,7 @@ export interface LiquidNetworkParams {
 
 /** Widely-used HRPs: Liquid mainnet uses 'ex'/'lq', testnet 'tex'/'tq', signet varies. */
 export const LIQUID_MAINNET: LiquidNetworkParams = { p2wshHrp: 'ex', taprootHrp: 'lq' };
+/** Liquid testnet HRPs: P2WSH `tex`, taproot `tq`. */
 export const LIQUID_TESTNET: LiquidNetworkParams = { p2wshHrp: 'tex', taprootHrp: 'tq' };
 /** BAO signet Liquid uses the testnet HRPs with signet asset ids on-chain. */
 export const BAO_SIGNET: LiquidNetworkParams = { p2wshHrp: 'tex', taprootHrp: 'tq' };
@@ -268,8 +416,8 @@ function to5BitWords(bytes: Uint8Array): number[] {
 
 /** 32-byte program body + witness version word (0..16) → bech32 word array. */
 function programToWords(programBody: Uint8Array, versionWord: number): Uint8Array {
-  if (programBody.length !== 32) throw new Error(`liquidEscrow: program body must be 32 bytes, got ${programBody.length}`);
-  if (versionWord < 0 || versionWord > 16) throw new Error(`liquidEscrow: bad witness version ${versionWord}`);
+  if (programBody.length !== 32) throw new CourtArgumentError('LIQUID_ARGUMENT', `liquidEscrow: program body must be 32 bytes, got ${programBody.length}`);
+  if (versionWord < 0 || versionWord > 16) throw new CourtArgumentError('LIQUID_ARGUMENT', `liquidEscrow: bad witness version ${versionWord}`);
   const words = to5BitWords(programBody);
   return Uint8Array.from([versionWord, ...words]);
 }
@@ -343,7 +491,7 @@ export function tapMerkleRoot(leaves: readonly string[]): string {
 
   function merkle(list: Uint8Array[]): Uint8Array {
     if (list.length === 0) {
-      throw new Error('liquidEscrow: cannot compute merkle root of an empty leaf list');
+      throw new CourtArgumentError('LIQUID_ARGUMENT', 'liquidEscrow: cannot compute merkle root of an empty leaf list');
     }
     if (list.length === 1) return list[0];
     // Bitcoin Core's taproot_tree_helper splits at len // 2, NOT at the
@@ -360,10 +508,10 @@ export function tapMerkleRoot(leaves: readonly string[]): string {
 /** Taproot v1 program from the internal key (x-only) - script path via merkle root. */
 export function taprootProgram(internalKeyXOnly: string, merkleRootHex?: string): Uint8Array {
   const key = hexToBytes(internalKeyXOnly);
-  if (key.length !== 32) throw new Error('liquidEscrow: taproot internal key must be 32-byte x-only');
+  if (key.length !== 32) throw new CourtArgumentError('LIQUID_ARGUMENT', 'liquidEscrow: taproot internal key must be 32-byte x-only');
   const merkle = merkleRootHex === undefined ? new Uint8Array(0) : hexToBytes(merkleRootHex);
   if (merkleRootHex !== undefined && merkle.length !== 32) {
-    throw new Error('liquidEscrow: merkle root must be 32 bytes');
+    throw new CourtArgumentError('LIQUID_ARGUMENT', 'liquidEscrow: merkle root must be 32 bytes');
   }
   const P = pointFromXOnly(key);
   // BIP-341: t = int(hash_TapTweak(P || h)); h is empty when there is no
@@ -374,7 +522,7 @@ export function taprootProgram(internalKeyXOnly: string, merkleRootHex?: string)
   const tweakHash = taggedHash('TapTweak/elements', key, merkle);
   const t = bytesToScalar(tweakHash);
   if (t >= Point.Fn.ORDER) {
-    throw new Error('liquidEscrow: taproot tweak exceeds the curve order');
+    throw new LiquidEscrowError('LIQUID_STATE', 'liquidEscrow: taproot tweak exceeds the curve order');
   }
   // Q = P + t*G, x-only. BIP-341 does NOT force even Y on Q: the parity of Q
   // is carried in the script-path control block (and for key-path spending
@@ -399,8 +547,9 @@ export function taprootAddress(internalKeyXOnly: string, merkleRootHex: string |
   return encodeBech32(net.taprootHrp, words, 84, true);
 }
 
-// ── Transaction skeleton ─────────────────────────────────────────────────────
+// -- Transaction skeleton -----------------------------------------------------
 
+/** One escrow-funding UTXO (court-side skeleton view). */
 export interface LiquidUtxo {
   readonly txid: string;
   readonly vout: number;
@@ -410,11 +559,17 @@ export interface LiquidUtxo {
   readonly scriptHex: string;
 }
 
+/** One release output: recipient script + amount in sats. */
 export interface LiquidRecipient {
   readonly scriptHex: string;
   readonly amountSats: number;
 }
 
+/**
+ * Court-side release transaction skeleton: inputs, recipients, totals, and
+ * the implied fee. The host confirms outpoints, adds change, and
+ * broadcasts; this is a plan, not a signed transaction.
+ */
 export interface ReleaseSkeleton {
   /** Inputs (host confirms outpoints). */
   readonly inputs: readonly LiquidUtxo[];
@@ -438,21 +593,21 @@ export function buildReleaseSkeleton(
   recipients: readonly LiquidRecipient[],
   minFeeSats = 1_000,
 ): ReleaseSkeleton {
-  if (inputs.length === 0) throw new Error('liquidEscrow: no inputs');
-  if (recipients.length === 0) throw new Error('liquidEscrow: no recipients');
+  if (inputs.length === 0) throw new CourtArgumentError('LIQUID_ARGUMENT', 'liquidEscrow: no inputs');
+  if (recipients.length === 0) throw new CourtArgumentError('LIQUID_ARGUMENT', 'liquidEscrow: no recipients');
   for (const r of recipients) {
     if (!Number.isInteger(r.amountSats) || r.amountSats <= 0) {
-      throw new Error(`liquidEscrow: invalid recipient amount ${r.amountSats}`);
+      throw new CourtArgumentError('LIQUID_ARGUMENT', `liquidEscrow: invalid recipient amount ${r.amountSats}`);
     }
     if (r.scriptHex.length === 0 || r.scriptHex.length % 2 !== 0 || !/^[0-9a-f]+$/i.test(r.scriptHex)) {
-      throw new Error('liquidEscrow: recipient script must be even-length hex');
+      throw new CourtArgumentError('LIQUID_ARGUMENT', 'liquidEscrow: recipient script must be even-length hex');
     }
   }
   const inSats = inputs.reduce((n, u) => n + u.amountSats, 0);
   const outSats = recipients.reduce((n, r) => n + r.amountSats, 0);
   const feeSats = inSats - outSats;
   if (feeSats < minFeeSats) {
-    throw new Error(`liquidEscrow: fee ${feeSats} < min ${minFeeSats}`);
+    throw new CourtArgumentError('LIQUID_ARGUMENT', `liquidEscrow: fee ${feeSats} < min ${minFeeSats}`);
   }
   return { inputs, recipients, inSats, outSats, feeSats };
 }
@@ -467,17 +622,17 @@ export function assembleMultisigWitness(
   threshold: number,
 ): string[] {
   if (partialSigs.length < threshold) {
-    throw new Error(`liquidEscrow: ${partialSigs.length} sigs < threshold ${threshold}`);
+    throw new CourtArgumentError('LIQUID_ARGUMENT', `liquidEscrow: ${partialSigs.length} sigs < threshold ${threshold}`);
   }
   return ['', ...partialSigs];
 }
 
-// ── Assertion: script length sanity + known vectors guard ───────────────────
+// -- Assertion: script length sanity + known vectors guard -------------------
 
 /** Sanity: any built script must fit in a P2WSH (well below 10k limit). */
 export function assertScriptSane(scriptHex: string, maxLength = 10_000): void {
   const b = hexToBytes(scriptHex);
   if (b.length === 0 || b.length > maxLength) {
-    throw new Error(`liquidEscrow: script length ${b.length} out of sane range`);
+    throw new CourtArgumentError('LIQUID_ARGUMENT', `liquidEscrow: script length ${b.length} out of sane range`);
   }
 }

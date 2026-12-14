@@ -31,6 +31,8 @@ import { ratingToStars } from '@/lib/bookstr';
 import { formatNumber } from '@/lib/formatNumber';
 import { useAppContext } from '@/hooks/useAppContext';
 import { useWeather, getPrecipitation } from '@/hooks/useWeather';
+import { CommentsReadError } from '@/components/CommentsReadError';
+import { FailedReadState } from '@/components/FailedReadState';
 import { useComments } from '@/hooks/useComments';
 import { useBookReviews } from '@/hooks/useBookReviews';
 import { useAuthor } from '@/hooks/useAuthor';
@@ -45,7 +47,7 @@ import { useWikipediaSummary } from '@/hooks/useWikipediaSummary';
 import { useWikidataEntity } from '@/hooks/useWikidataEntity';
 import { useToast } from '@/hooks/useToast';
 import { getDisplayName } from '@/lib/getDisplayName';
-import { timeAgo } from '@/lib/timeAgo';
+import { timeAgo, useNow } from '@/lib/timeAgo';
 import { extractWikipediaTitle, extractWikidataId } from '@/lib/linkEmbed';
 import { cn } from '@/lib/utils';
 import type { NostrEvent } from '@nostrify/nostrify';
@@ -250,7 +252,7 @@ export function ExternalContentView({ uri, focusedEventId }: ExternalContentView
   const commentRoot: URL | `#${string}` | undefined = commentRootUrl ?? commentRootId;
 
   const { muteItems } = useMuteList();
-  const { data: commentsData, isLoading: commentsLoading } = useComments(commentRoot, 500);
+  const { data: commentsData, isLoading: commentsLoading, isError: commentsError, relayReachable: commentsRelayReachable, refetch: refetchComments } = useComments(commentRoot, 500);
 
   // Build a reply tree: direct replies each paired with their first sub-reply.
   const orderedReplies = useMemo(() => {
@@ -350,6 +352,8 @@ export function ExternalContentView({ uri, focusedEventId }: ExternalContentView
           commentRoot={commentRoot}
           orderedReplies={orderedReplies}
           commentsLoading={commentsLoading}
+          commentsError={commentsError || commentsRelayReachable === false}
+          onRetry={() => void refetchComments()}
           focusedEventId={focusedEventId}
         />
       ) : (
@@ -357,6 +361,8 @@ export function ExternalContentView({ uri, focusedEventId }: ExternalContentView
           commentRoot={commentRoot}
           orderedReplies={orderedReplies}
           commentsLoading={commentsLoading}
+          commentsError={commentsError || commentsRelayReachable === false}
+          onRetry={() => void refetchComments()}
           focusedEventId={focusedEventId}
         />
       )}
@@ -373,12 +379,14 @@ interface ExternalCommentsSectionProps {
   commentRoot: URL | `#${string}` | undefined;
   orderedReplies: Array<{ reply: NostrEvent; firstSubReply?: NostrEvent }>;
   commentsLoading: boolean;
+  commentsError: boolean;
+  onRetry: () => void;
   /** Highlight the comment matching this id within the thread, if present. */
   focusedEventId?: string;
 }
 
 /** Inline compose box + threaded replies list (or loading/empty state). */
-function ExternalCommentsSection({ commentRoot, orderedReplies, commentsLoading, focusedEventId }: ExternalCommentsSectionProps) {
+function ExternalCommentsSection({ commentRoot, orderedReplies, commentsLoading, commentsError, onRetry, focusedEventId }: ExternalCommentsSectionProps) {
   return (
     <>
       {commentRoot && <ComposeBox compact replyTo={commentRoot} />}
@@ -387,6 +395,8 @@ function ExternalCommentsSection({ commentRoot, orderedReplies, commentsLoading,
           <CommentsSkeleton />
         ) : orderedReplies.length > 0 ? (
           <FlatThreadedReplyList replies={orderedReplies} focusedEventId={focusedEventId} />
+        ) : commentsError ? (
+          <CommentsReadError onRetry={onRetry} />
         ) : (
           <CommentsEmptyState />
         )}
@@ -438,15 +448,29 @@ interface BookContentTabsProps {
   commentRoot: URL | `#${string}` | undefined;
   orderedReplies: Array<{ reply: NostrEvent; firstSubReply?: NostrEvent }>;
   commentsLoading: boolean;
+  commentsError: boolean;
+  onRetry: () => void;
   focusedEventId?: string;
 }
 
 type BookTab = 'comments' | 'reviews';
 
-function BookContentTabs({ isbn, commentRoot, orderedReplies, commentsLoading, focusedEventId }: BookContentTabsProps) {
+/** Reviews/Comments tabs for ISBN pages. Exported for read-state tests. */
+export function BookContentTabs({ isbn, commentRoot, orderedReplies, commentsLoading, commentsError, onRetry, focusedEventId }: BookContentTabsProps) {
   const { user } = useCurrentUser();
-  const { data: reviews = [], isLoading: reviewsLoading } = useBookReviews(isbn);
+  const {
+    data: reviews = [],
+    isLoading: reviewsLoading,
+    isFetching: reviewsFetching,
+    isError: reviewsError,
+    relayReachable: reviewsRelayReachable,
+    refetch: refetchReviews,
+  } = useBookReviews(isbn);
   const [activeTab, setActiveTab] = useState<BookTab>('comments');
+
+  // A thrown read or a read that never reached a relay must not be presented
+  // as "No reviews yet": the reviews may exist, the fetch failed.
+  const reviewsReadFailed = reviewsError || reviewsRelayReachable === false;
 
   const commentCount = orderedReplies.length;
   const reviewCount = reviews.length;
@@ -472,6 +496,8 @@ function BookContentTabs({ isbn, commentRoot, orderedReplies, commentsLoading, f
           commentRoot={commentRoot}
           orderedReplies={orderedReplies}
           commentsLoading={commentsLoading}
+          commentsError={commentsError}
+          onRetry={onRetry}
           focusedEventId={focusedEventId}
         />
       ) : (
@@ -497,6 +523,12 @@ function BookContentTabs({ isbn, commentRoot, orderedReplies, commentsLoading, f
                 <BookReviewCard key={event.id} event={event} review={review} />
               ))}
             </div>
+          ) : reviewsReadFailed ? (
+            <FailedReadState
+              message="Couldn't load reviews."
+              onRetry={() => void refetchReviews()}
+              isRetrying={reviewsFetching}
+            />
           ) : (
             <div className="py-12 text-center text-muted-foreground text-sm">
               <Star className="size-12 mx-auto mb-4 opacity-30" />
@@ -515,6 +547,7 @@ function BookContentTabs({ isbn, commentRoot, orderedReplies, commentsLoading, f
 // ---------------------------------------------------------------------------
 
 function BookReviewCard({ event, review }: { event: NostrEvent; review: BookReview }) {
+  const now = useNow();
   const author = useAuthor(event.pubkey);
   const metadata = author.data?.metadata;
   const avatarShape = getAvatarShape(metadata);
@@ -553,7 +586,7 @@ function BookReviewCard({ event, review }: { event: NostrEvent; review: BookRevi
                   {displayName}
                 </Link>
               </ProfileHoverCard>
-              <p className="text-xs text-muted-foreground">{timeAgo(event.created_at)}</p>
+              <p className="text-xs text-muted-foreground">{timeAgo(event.created_at, now)}</p>
             </div>
 
             {/* Star rating */}

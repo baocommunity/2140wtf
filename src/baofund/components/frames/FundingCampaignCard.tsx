@@ -9,6 +9,7 @@ import React from 'react';
 import { FundAreaChart } from './FundAreaChart';
 import { stripMainnetMarker } from '../../lib/cashu/mainnetMarker';
 import { railLabel } from '../../lib/baoFundraising';
+import { fundUniverseLabel } from '../../lib/fundNetwork';
 import '../../theme/newspaperTheme.css';
 
 export interface CampaignMarketDraft {
@@ -28,7 +29,9 @@ export interface CampaignCardDraft {
   subcategory?: string | null;
   pledgedSats: number;
   goalSats: number;
-  endTimeSec: number;
+  /** Real campaign/milestone end time (unix seconds). Absent when the source
+   *  has none - never fabricate a placeholder countdown. */
+  endTimeSec?: number;
   /** Cumulative daily contributions (sats). Omit when not available. */
   contributions?: number[];
   /** Milestone lifecycle status from the protocol. */
@@ -88,6 +91,13 @@ function formatTimeLeft(endSec: number, nowSec: number): string {
   return `${Math.max(1, Math.floor(s / 60))}m`;
 }
 
+/** A real deadline is a positive, finite epoch second. A legacy 0 (or a
+ *  malformed value) is a placeholder, not 1970 - it must never render a
+ *  countdown ("1m" for a deadline that does not exist). */
+function hasDeadline(endSec: number | undefined): endSec is number {
+  return typeof endSec === 'number' && Number.isFinite(endSec) && endSec > 0;
+}
+
 const STATUS_STYLE: Record<NonNullable<CampaignCardDraft['status']>, { label: string; color: string }> = {
   locked: { label: 'Locked', color: 'var(--np-muted)' },
   unlocked: { label: 'Funded', color: 'var(--np-accent-2)' },
@@ -121,7 +131,12 @@ export const FundingCampaignCard = React.memo(function FundingCampaignCard({
   const pct = campaign.goalSats > 0
     ? Math.min(100, Math.round((campaign.pledgedSats / campaign.goalSats) * 100))
     : 0;
-  const closed = campaign.endTimeSec < now;
+  const closed = hasDeadline(campaign.endTimeSec) && campaign.endTimeSec < now;
+  const deadlineLabel = !hasDeadline(campaign.endTimeSec)
+    ? 'No deadline'
+    : campaign.endTimeSec < now
+      ? 'Deadline passed'
+      : formatTimeLeft(campaign.endTimeSec, now);
   const st = campaign.status && campaign.status !== 'locked' ? STATUS_STYLE[campaign.status] : null;
   // Fail closed: only an explicit API-backed flag makes a campaign real.
   const isReal = campaign.mainnetCashu === true;
@@ -252,7 +267,7 @@ export const FundingCampaignCard = React.memo(function FundingCampaignCard({
           className="mt-2 flex items-center justify-between text-[10px] uppercase tracking-[0.13em]"
           style={{ fontFamily: 'var(--np-font-mono)', color: 'var(--np-muted)' }}
         >
-          <span>{formatTimeLeft(campaign.endTimeSec, now)}</span>
+          <span>{deadlineLabel}</span>
         </div>
 
         <div className="mt-3 flex items-center justify-between">
@@ -278,7 +293,7 @@ export const FundingCampaignCard = React.memo(function FundingCampaignCard({
                       }
                 }
               >
-                {isReal ? 'Fund with real Cashu' : 'Fund this project (testnet)'}
+                {isReal ? 'Fund with real Cashu (mainnet)' : `Fund this project (${fundUniverseLabel()})`}
               </button>
             )}
             {onChat && campaign.frId && (

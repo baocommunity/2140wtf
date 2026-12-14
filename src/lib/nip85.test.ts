@@ -3,37 +3,34 @@ import type { NostrEvent } from '@nostrify/nostrify';
 
 import {
   chunkPubkeys,
-  median,
+  HOUSE_TRUST_PROVIDER,
   NIP85_KIND,
   parseRankAssertions,
+  parseTrustProvider,
+  TRUST_PROVIDER_LIST_KIND,
   WOT_CHUNK_SIZE,
 } from '@/lib/nip85';
 
 const PK_A = 'a'.repeat(64);
 const PK_B = 'b'.repeat(64);
+const PROVIDER = 'd'.repeat(64);
 
-function assertion(d: string, tags: string[][], kind = NIP85_KIND): NostrEvent {
+function assertion(
+  d: string,
+  tags: string[][],
+  kind = NIP85_KIND,
+  opts: { pubkey?: string; createdAt?: number; id?: string } = {},
+): NostrEvent {
   return {
-    id: 'x'.repeat(64),
-    pubkey: 'c'.repeat(64),
+    id: opts.id ?? 'x'.repeat(64),
+    pubkey: opts.pubkey ?? 'c'.repeat(64),
     kind,
-    created_at: 1_700_000_000,
+    created_at: opts.createdAt ?? 1_700_000_000,
     content: '',
     sig: 'y'.repeat(128),
     tags: [['d', d], ...tags],
   };
 }
-
-describe('median', () => {
-  it('picks the middle of an odd list', () => {
-    expect(median([10, 90, 50])).toBe(50);
-  });
-
-  it('averages the two middles of an even list', () => {
-    expect(median([40, 60])).toBe(50);
-    expect(median([40, 61])).toBe(51); // rounds 50.5 up
-  });
-});
 
 describe('parseRankAssertions', () => {
   it('maps a single assertion to its clamped rank', () => {
@@ -41,13 +38,24 @@ describe('parseRankAssertions', () => {
     expect(ranks.get(PK_A)).toBe(87);
   });
 
-  it('medians multiple provider assertions for the same pubkey', () => {
+  it('keeps the newest card per subject instead of a median', () => {
     const ranks = parseRankAssertions([
-      assertion(PK_A, [['rank', '90']]),
-      assertion(PK_A, [['rank', '91']]),
-      assertion(PK_A, [['rank', '12']]), // outlier provider is absorbed
+      assertion(PK_A, [['rank', '90']], NIP85_KIND, { createdAt: 100 }),
+      assertion(PK_A, [['rank', '91']], NIP85_KIND, { createdAt: 200 }),
+      assertion(PK_A, [['rank', '12']], NIP85_KIND, { createdAt: 150 }),
     ]);
-    expect(ranks.get(PK_A)).toBe(90);
+    expect(ranks.get(PK_A)).toBe(91);
+  });
+
+  it('only counts cards signed by the selected provider', () => {
+    const ranks = parseRankAssertions(
+      [
+        assertion(PK_A, [['rank', '99']], NIP85_KIND, { pubkey: PROVIDER }),
+        assertion(PK_A, [['rank', '5']], NIP85_KIND, { pubkey: 'e'.repeat(64) }),
+      ],
+      PROVIDER,
+    );
+    expect(ranks.get(PK_A)).toBe(99);
   });
 
   it('clamps out-of-range ranks to 0..100', () => {
@@ -94,5 +102,55 @@ describe('chunkPubkeys', () => {
 
   it('returns no chunks for an empty list', () => {
     expect(chunkPubkeys([])).toEqual([]);
+  });
+});
+
+describe('parseTrustProvider', () => {
+  const PROVIDER = 'f'.repeat(64);
+
+  function listEvent(tags: string[][], kind = TRUST_PROVIDER_LIST_KIND): NostrEvent {
+    return {
+      id: 'x'.repeat(64),
+      pubkey: 'c'.repeat(64),
+      kind,
+      created_at: 1_700_000_000,
+      content: '',
+      sig: 'y'.repeat(128),
+      tags,
+    };
+  }
+
+  it('reads the rank provider and its relay from a kind 10040', () => {
+    expect(
+      parseTrustProvider(
+        listEvent([
+          ['30382:followers', PROVIDER, 'wss://scores.example'],
+          ['30382:rank', PROVIDER, 'wss://scores.example'],
+        ]),
+      ),
+    ).toEqual({ pubkey: PROVIDER, relay: 'wss://scores.example' });
+  });
+
+  it('ignores provider tags that are not ranks', () => {
+    expect(
+      parseTrustProvider(listEvent([['30382:followers', PROVIDER, 'wss://scores.example']])),
+    ).toBeNull();
+  });
+
+  it('rejects a malformed provider pubkey or relay', () => {
+    expect(parseTrustProvider(listEvent([['30382:rank', 'not-hex', 'wss://scores.example']]))).toBeNull();
+    expect(parseTrustProvider(listEvent([['30382:rank', PROVIDER, 'https://scores.example']]))).toBeNull();
+    expect(parseTrustProvider(listEvent([['30382:rank', PROVIDER]]))).toBeNull();
+  });
+
+  it('returns null for other kinds and empty events', () => {
+    expect(parseTrustProvider(listEvent([['30382:rank', PROVIDER, 'wss://scores.example']], 10002))).toBeNull();
+    expect(parseTrustProvider(null)).toBeNull();
+    expect(parseTrustProvider(undefined)).toBeNull();
+  });
+
+  it('ships a valid house provider', () => {
+    expect(HOUSE_TRUST_PROVIDER.pubkey).toMatch(/^[0-9a-f]{64}$/);
+    expect(HOUSE_TRUST_PROVIDER.relay).toMatch(/^wss:\/\//);
   });
 });

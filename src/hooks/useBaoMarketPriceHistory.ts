@@ -1,7 +1,8 @@
 import { useQuery } from '@tanstack/react-query';
 
 import type { BaoMarket } from '@/lib/baoMarketParser';
-import { baoPublicApiBase } from '@/lib/baoMarketApi';
+import { baoApiFetch } from '@/lib/baoMarketApi';
+import { baoMarketNetwork } from '@/lib/baoRelayMarkets';
 
 export type PriceHistoryRange = '1H' | '1D' | '1W' | '1M' | 'ALL';
 
@@ -82,28 +83,13 @@ async function fetchOutcomeHistory(
   signal: AbortSignal,
 ): Promise<PricePoint[]> {
   const params = new URLSearchParams({ period, outcome_id: outcomeId });
-  const path = `${baoPublicApiBase()}/markets/${encodeURIComponent(marketId)}/price-history?${params.toString()}`;
-
-  const publicPath = `${baoPublicApiBase()}/markets/${encodeURIComponent(marketId)}/price-history?${params.toString()}`;
-
-  let res: Response;
-  try {
-    res = await fetch(path, { signal });
-    const contentType = res.headers.get('content-type') ?? '';
-    if (!res.ok || !contentType.includes('application/json')) {
-      // Fall back to the public Bao API when the same-origin path is not proxied
-      // (e.g. a static SPA server returning HTML 200 for unknown routes).
-      res = await fetch(publicPath, { signal });
-    }
-  } catch {
-    // Fall back to the public Bao API when running outside the hosted/proxied environment.
-    res = await fetch(publicPath, { signal });
-  }
-
-  if (!res.ok) {
-    throw new Error(`Price history API returned ${res.status}`);
-  }
-
+  // The old code built both URLs from baoPublicApiBase() (identical) and was
+  // CORS-blocked on local dev origins, and could show demo history for a
+  // testnet market. baoApiFetch picks the active network's base.
+  const res = await baoApiFetch(
+    `/markets/${encodeURIComponent(marketId)}/price-history?${params.toString()}`,
+    signal,
+  );
   const json = (await res.json()) as PriceHistoryApiResponse;
   const prices = json.data?.prices;
   if (!Array.isArray(prices)) {
@@ -123,16 +109,19 @@ export function useBaoMarketPriceHistory(
   range: PriceHistoryRange = 'ALL',
 ) {
   return useQuery<Record<string, PricePoint[]>>({
-    queryKey: ['bao-market-price-history', market?.marketId, range],
+    queryKey: ['bao-market-price-history', baoMarketNetwork(), market?.marketId, range],
     queryFn: async ({ signal }) => {
       if (!market) return {};
 
       const period = rangeToPeriod(range);
       const result: Record<string, PricePoint[]> = {};
+      let failedOutcomes = 0;
 
       await Promise.all(
         market.outcomes.map(async (outcome) => {
           const ids = outcomeQueryIds(outcome);
+          let failures = 0;
+          let notFoundOnly = true;
 
           for (const id of ids) {
             try {
@@ -141,17 +130,32 @@ export function useBaoMarketPriceHistory(
                 result[outcome.label] = points;
                 return;
               }
-            } catch {
-              // Try the next candidate outcome id.
+            } catch (error) {
+              // Alias miss or outage — try the next candidate id.
+              failures += 1;
+              if (!String(error).includes('returned 404')) notFoundOnly = false;
             }
+          }
+
+          // Every candidate id failed. A 404 means this market simply has no
+          // history (relay-only / DLC); only real failures are outages.
+          if (ids.length > 0 && failures === ids.length && !notFoundOnly) {
+            failedOutcomes += 1;
           }
         }),
       );
+
+      // Every outcome failed. Surface the outage so the chart shows its error
+      // state instead of claiming the market has no trade history.
+      if (market.outcomes.length > 0 && failedOutcomes === market.outcomes.length) {
+        throw new Error('Could not load market price history');
+      }
 
       return result;
     },
     enabled: !!market,
     staleTime: 60 * 1000,
     gcTime: 5 * 60 * 1000,
+    retry: false,
   });
 }

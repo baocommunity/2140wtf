@@ -11,6 +11,7 @@
 import React, { useState } from 'react';
 import type { DisputeStatusView } from '../lib/court/disputeStatus';
 import { refundRaceCopy } from '../lib/court/disputeStatus';
+import type { CourtConfirmationStatus } from '@/hooks/useCourtConfirmations';
 
 const PHASE_LABELS: Record<string, string> = {
   dispute: 'Dispute window',
@@ -37,6 +38,9 @@ export function DisputeStatusCard({
   myPubkey,
   viewerRole,
   onExecute,
+  confirmation,
+  confirmationError = false,
+  onRetryConfirmation,
 }: {
   status: DisputeStatusView;
   now: number;
@@ -48,14 +52,22 @@ export function DisputeStatusCard({
   viewerRole: 'donor' | 'founder';
   /** S3 affordance: call the release route with the attestation. Absent = hide. */
   onExecute?: (attestationEventId: string, winnerPubkey: string) => void;
+  /** Observed universal-confirmation status. Absent = row hidden. */
+  confirmation?: CourtConfirmationStatus | null;
+  /** The confirmation read failed: NOT the same as "no confirmation". */
+  confirmationError?: boolean;
+  /** Retry the confirmation read. */
+  onRetryConfirmation?: () => void;
 }) {
   const [expanded, setExpanded] = useState(false);
   const { dispute, phases, canStillResolveInTime, terminal } = status;
 
   const current = phases.find((p) => now >= p.startsAt && now < p.endsAt) ?? null;
   const next = phases.find((p) => p.startsAt > now) ?? null;
-  const doneCount = phases.filter((p) => p.endsAt <= now).length;
   const phaseList = phases.filter((p) => p.phase !== 'refund');
+  // Count only the phases the dots actually render (refund is intentionally
+  // excluded below); counting it made the aria label read e.g. "9 of 8".
+  const doneCount = phaseList.filter((p) => p.endsAt <= now).length;
   // Parties read as words, never as 64-hex ids (owner rule): the viewer is
   // one of the two escrow parties, so every other party is the counterparty.
   const partyLabel = (pubkey: string | null | undefined): string => {
@@ -89,6 +101,28 @@ export function DisputeStatusCard({
           <span>All phases complete - verdict {terminal.kind === 'verdict' ? 'reached' : 'pending'}</span>
         )}
       </div>
+
+      {/* Observed universal-confirmation status (P1 read path) */}
+      {confirmationError ? (
+        // A failed read must not look like "no confirmations observed".
+        <div className="dispute-status-confirm" role="status">
+          <span>Confirmation status unavailable —</span>{' '}
+          {onRetryConfirmation ? (
+            <button type="button" className="dispute-status-toggle" onClick={onRetryConfirmation}>
+              retry
+            </button>
+          ) : (
+            <span>retry later</span>
+          )}
+        </div>
+      ) : confirmation ? (
+        <div className="dispute-status-confirm" data-stage={confirmation.stage}>
+          <span>Confirmations: {confirmation.stage}</span>
+          <span> · {confirmation.confirmations}/{confirmation.threshold} jurors</span>
+          {confirmation.challenged && <span> · challenged</span>}
+          {confirmation.verified && <span> · batch verified ✓</span>}
+        </div>
+      ) : null}
 
       {/* Refund-race honesty (round-3: role-specific) */}
       {!canStillResolveInTime && terminal.kind === 'active' && (

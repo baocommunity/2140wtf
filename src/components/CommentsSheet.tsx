@@ -3,7 +3,7 @@
  * comments/replies on any Nostr event.
  */
 
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { X } from 'lucide-react';
 import { useNostr } from '@nostrify/react';
@@ -13,12 +13,16 @@ import type { NostrEvent } from '@nostrify/nostrify';
 import { useAuthor } from '@/hooks/useAuthor';
 import { useProfileUrl } from '@/hooks/useProfileUrl';
 import { getDisplayName } from '@/lib/getDisplayName';
-import { timeAgo } from '@/lib/timeAgo';
+import { timeAgo, useNow } from '@/lib/timeAgo';
 import { Avatar, AvatarImage, AvatarFallback } from '@/components/ui/avatar';
 import { getAvatarShape } from '@/lib/avatarShape';
 import { Skeleton } from '@/components/ui/skeleton';
 import { ProfileHoverCard } from '@/components/ProfileHoverCard';
+import { CommentsReadError } from '@/components/CommentsReadError';
 import { ComposeBox } from '@/components/ComposeBox';
+import { WotCollapsedReplies } from '@/components/WotCollapsedReplies';
+import { useWotReplyTrust } from '@/hooks/useWotReplyTrust';
+import { partitionFlatByTrust } from '@/lib/wotReplies';
 
 function getTag(tags: string[][], name: string): string | undefined {
   return tags.find(([n]) => n === name)?.[1];
@@ -92,6 +96,7 @@ function useEventComments(event: NostrEvent | undefined) {
 // ── comment row ───────────────────────────────────────────────────────────────
 
 function CommentRow({ event }: { event: NostrEvent }) {
+  const now = useNow();
   const author = useAuthor(event.pubkey);
   const metadata = author.data?.metadata;
   const avatarShape = getAvatarShape(metadata);
@@ -121,7 +126,7 @@ function CommentRow({ event }: { event: NostrEvent }) {
               {displayName}
             </Link>
           </ProfileHoverCard>
-          <span className="text-[10px] text-muted-foreground shrink-0">{timeAgo(event.created_at)}</span>
+          <span className="text-[10px] text-muted-foreground shrink-0">{timeAgo(event.created_at, now)}</span>
         </div>
         <p className="text-xs text-foreground/90 leading-relaxed break-words line-clamp-4">
           {event.content}
@@ -153,7 +158,7 @@ interface CommentsModalProps {
 }
 
 export function CommentsSheet({ event, open, onClose }: CommentsModalProps) {
-  const { data: rawComments = [], isLoading, dataUpdatedAt } = useEventComments(event);
+  const { data: rawComments = [], isLoading, isError, refetch, dataUpdatedAt } = useEventComments(event);
   const [portalContainer, setPortalContainer] = useState<HTMLElement | undefined>(undefined);
 
   // Only show comments once the query has actually fetched for this event.
@@ -163,6 +168,20 @@ export function CommentsSheet({ event, open, onClose }: CommentsModalProps) {
     const seen = new Set<string>();
     return rawComments.filter((e) => seen.has(e.id) ? false : (seen.add(e.id), true));
   }, [rawComments, dataUpdatedAt]);
+
+  // Replies outside the Web of Trust start collapsed; the root's author always passes.
+  const wotExempt = useMemo(() => (event ? [event.pubkey] : []), [event]);
+  const wotTrust = useWotReplyTrust(comments.map((c) => c.pubkey), { exempt: wotExempt });
+  const wotComments = useMemo(
+    () => partitionFlatByTrust(comments, (c) => c.pubkey, wotTrust.isTrusted),
+    [comments, wotTrust.isTrusted],
+  );
+  const [showWotComments, setShowWotComments] = useState(false);
+
+  // A new thread starts collapsed again.
+  useEffect(() => {
+    setShowWotComments(false);
+  }, [event?.id]);
 
   const modalRef = useCallback((node: HTMLDivElement | null) => {
     setPortalContainer(node ?? undefined);
@@ -210,6 +229,12 @@ export function CommentsSheet({ event, open, onClose }: CommentsModalProps) {
                 <div className="py-2">
                   {Array.from({ length: 5 }).map((_, i) => <CommentSkeleton key={i} />)}
                 </div>
+              ) : comments.length === 0 && isError ? (
+                <CommentsReadError
+                  noun={event?.kind === 1 ? 'replies' : 'comments'}
+                  onRetry={() => void refetch()}
+                  className="h-40"
+                />
               ) : comments.length === 0 ? (
                 <div className="flex items-center justify-center h-32">
                   <p className="text-sm text-muted-foreground">
@@ -217,7 +242,19 @@ export function CommentsSheet({ event, open, onClose }: CommentsModalProps) {
                 </p>
                 </div>
               ) : (
-                comments.map((reply) => <CommentRow key={reply.id} event={reply} />)
+                <>
+                  {wotComments.visible.map((reply) => <CommentRow key={reply.id} event={reply} />)}
+                  {wotComments.hidden.length > 0 && (
+                    showWotComments ? (
+                      wotComments.hidden.map((reply) => <CommentRow key={reply.id} event={reply} />)
+                    ) : (
+                      <WotCollapsedReplies
+                        count={wotComments.hidden.length}
+                        onShow={() => setShowWotComments(true)}
+                      />
+                    )
+                  )}
+                </>
               )}
             </div>
           </PortalContainerProvider>

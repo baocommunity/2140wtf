@@ -27,11 +27,11 @@ export const BAO_POLL_RELAYS = [
   'wss://nostr.bitcoiner.social',
   // *.nostr.land removed: AUTH-gated for real traffic — anonymous queries get
   // an AUTH challenge instead of events, stalling grouped pool queries.
-  'wss://relay.nostr.band',
+  'wss://relay.dreamith.to',
   'wss://nostr.jcloud.es',
   'wss://nostr.swiss-enigma.ch',
   'wss://relay.nsecbunker.com',
-  'wss://relay.bao.network',
+  'wss://relay.bao.markets',
   // purplepag.es and nostr-relay.psfoundation.info removed: measured dead
   // (HTTP 502 / never EOSEs — see scripts/relay-latency-bench.mjs). They held
   // every poll query until the abort.

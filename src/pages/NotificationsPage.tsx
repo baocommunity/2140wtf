@@ -2,7 +2,7 @@ import { useState, useMemo, useEffect, useCallback } from 'react';
 import { useInView } from 'react-intersection-observer';
 import { useSeoMeta } from '@unhead/react';
 import { useQueryClient } from '@tanstack/react-query';
-import { Zap, AtSign, MessageCircle, Quote, Loader2, Award, MessageSquare, Users } from 'lucide-react';
+import { Zap, AtSign, MessageCircle, Quote, Loader2, Award, MessageSquare, Users, ShieldOff } from 'lucide-react';
 import { RepostIcon } from '@/components/icons/RepostIcon';
 import { Link, useNavigate } from 'react-router-dom';
 import { PullToRefresh } from '@/components/PullToRefresh';
@@ -13,7 +13,10 @@ import { Avatar, AvatarImage, AvatarFallback } from '@/components/ui/avatar';
 import { NoteCard } from '@/components/NoteCard';
 import { SubHeaderBar } from '@/components/SubHeaderBar';
 import { TabButton } from '@/components/TabButton';
+import { WotCollapsedReplies } from '@/components/WotCollapsedReplies';
 import { useCurrentUser } from '@/hooks/useCurrentUser';
+import { useWotReplyTrust } from '@/hooks/useWotReplyTrust';
+import { useWotFilterSetting } from '@/hooks/useWotFilterSetting';
 import { useAuthor } from '@/hooks/useAuthor';
 import { useEvent } from '@/hooks/useEvent';
 import type { NostrEvent } from '@nostrify/nostrify';
@@ -34,7 +37,7 @@ import { cn } from '@/lib/utils';
 import { ProfileHoverCard } from '@/components/ProfileHoverCard';
 import { Nip05Badge } from '@/components/Nip05Badge';
 import { useNip05Verify } from '@/hooks/useNip05Verify';
-import { timeAgo } from '@/lib/timeAgo';
+import { timeAgo, useNow } from '@/lib/timeAgo';
 import { ReactionEmoji, EmojifiedText } from '@/components/CustomEmoji';
 import { useBadgeDefinitions } from '@/hooks/useBadgeDefinitions';
 import { AcceptBadgeButton } from '@/components/AcceptBadgeButton';
@@ -158,8 +161,13 @@ export function NotificationsPage() {
     newNotificationIds,
     isLoading,
     hasFetched,
+    isError,
+    relayReachable,
+    refetch,
     markAsRead,
     markIdsRead,
+    markAsReadError,
+    retryMarkAsRead,
     hasNextPage,
     isFetchingNextPage,
     fetchNextPage,
@@ -212,6 +220,52 @@ export function NotificationsPage() {
     return filtered;
   }, [groupedItems, activeTab, muteItems, user]);
 
+  // Mentions and comments are the spam surface: authors outside the Web of
+  // Trust collapse behind one row. Reactions, zaps and reposts stay visible
+  // (a zap already costs the sender money).
+  const wotAuthors = useMemo(
+    () =>
+      filteredGroups
+        .filter((group) => group.kind === 1 || group.kind === 1111)
+        .flatMap((group) => group.actors.map((actor) => actor.event.pubkey)),
+    [filteredGroups],
+  );
+  const wotFilter = useWotFilterSetting();
+  const wotTrust = useWotReplyTrust(wotAuthors, { settings: wotFilter });
+  const isTrustedAuthor = wotTrust.isTrusted;
+  const wotInactive =
+    !!user &&
+    (!wotFilter.enabled || !wotFilter.replies || wotFilter.threshold <= 0);
+  const [wotGraceElapsed, setWotGraceElapsed] = useState(false);
+
+  useEffect(() => {
+    if (!user || wotInactive || wotTrust.resolved) {
+      setWotGraceElapsed(false);
+      return;
+    }
+    const timer = setTimeout(() => setWotGraceElapsed(true), 4000);
+    return () => clearTimeout(timer);
+  }, [user, wotInactive, wotTrust.resolved]);
+
+  const wotUnresolved =
+    !!user &&
+    !wotInactive &&
+    (wotTrust.isError || (wotGraceElapsed && !wotTrust.resolved));
+  const [showWotNotifications, setShowWotNotifications] = useState(false);
+  const wotGroups = useMemo(() => {
+    const visible: GroupedNotificationItem[] = [];
+    const hidden: GroupedNotificationItem[] = [];
+    for (const group of filteredGroups) {
+      const isReply = group.kind === 1 || group.kind === 1111;
+      const outside =
+        isReply &&
+        group.actors.length > 0 &&
+        group.actors.every((actor) => isTrustedAuthor(actor.event.pubkey) === false);
+      (outside ? hidden : visible).push(group);
+    }
+    return { visible, hidden };
+  }, [filteredGroups, isTrustedAuthor]);
+
   const tabs: { key: NotificationTab; label: string }[] = [
     { key: 'all', label: 'All' },
     { key: 'mentions', label: 'Mentions' },
@@ -242,8 +296,58 @@ export function NotificationsPage() {
       </SubHeaderBar>
       <div style={{ height: ARC_OVERHANG_PX }} />
 
+      {user && (wotInactive || wotUnresolved) && (
+        <div className="mx-4 mt-3 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs">
+          <p className="flex items-center gap-1.5 font-semibold">
+            <ShieldOff className="size-3.5" />
+            {wotInactive ? 'Reply spam is not being filtered' : 'Trust scores unavailable'}
+          </p>
+          <p className="mt-1 text-muted-foreground">
+            {wotInactive
+              ? 'Your content filter is off for replies and notifications, so strangers are shown.'
+              : 'The rank provider is unreachable, so strangers cannot be scored right now.'}
+          </p>
+          {wotInactive ? (
+            <button
+              type="button"
+              onClick={() => {
+                wotFilter.setEnabled(true);
+                wotFilter.setReplies(true);
+                if (wotFilter.threshold <= 0) wotFilter.setThreshold(40);
+              }}
+              className="mt-2 rounded-full bg-primary px-3 py-1 text-[11px] font-semibold text-primary-foreground"
+            >
+              Turn on filtering
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => void wotTrust.refetch()}
+              className="mt-2 rounded-full border border-border px-3 py-1 text-[11px] font-semibold"
+            >
+              Retry
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Content */}
       <PullToRefresh onRefresh={handleRefresh}>
+        {user && markAsReadError && (
+          <div
+            role="alert"
+            className="flex items-center justify-between gap-3 border-b border-border bg-destructive/10 px-4 py-2 text-xs text-destructive"
+          >
+            <span>Read state could not be synced to your account.</span>
+            <button
+              type="button"
+              onClick={() => { void retryMarkAsRead(); }}
+              className="shrink-0 font-medium underline underline-offset-2 hover:no-underline"
+            >
+              Try again
+            </button>
+          </div>
+        )}
         {user && activeTab === 'all' && unreadConversations.length > 0 && (
           <DmNotificationSection conversations={unreadConversations.map(({ conversation }) => conversation)} />
         )}
@@ -260,9 +364,35 @@ export function NotificationsPage() {
               <NotificationSkeleton key={i} />
             ))}
           </div>
+        ) : isError ? (
+          <div role="alert" className="py-16 text-center text-muted-foreground">
+            <p className="font-medium text-foreground">Could not load notifications.</p>
+            <p className="mt-1 text-sm">Check your connection and try again.</p>
+            <button
+              type="button"
+              onClick={refetch}
+              className="mt-4 rounded-full border border-border px-4 py-1.5 text-sm font-medium text-foreground hover:bg-muted"
+            >
+              Try again
+            </button>
+          </div>
+        ) : relayReachable === false && groupedItems.length === 0 ? (
+          <div role="alert" className="py-16 text-center text-muted-foreground">
+            <p className="font-medium text-foreground">
+              Couldn't reach any relay, so notifications didn't load.
+            </p>
+            <p className="mt-1 text-sm">Check your connection and try again.</p>
+            <button
+              type="button"
+              onClick={refetch}
+              className="mt-4 rounded-full border border-border px-4 py-1.5 text-sm font-medium text-foreground hover:bg-muted"
+            >
+              Try again
+            </button>
+          </div>
         ) : filteredGroups.length > 0 ? (
           <div>
-            {filteredGroups.map((group) => (
+            {wotGroups.visible.map((group) => (
               // Clicking a notification marks just that group as read (inner
               // links still navigate — this only clears the unread highlight).
               <div
@@ -276,6 +406,26 @@ export function NotificationsPage() {
                 />
               </div>
             ))}
+            {wotGroups.hidden.length > 0 && (
+              showWotNotifications ? (
+                wotGroups.hidden.map((group) => (
+                  <div
+                    key={group.key}
+                    onClick={() => {
+                      if (group.isNew) markIdsRead(group.actors.map((a) => a.event.id));
+                    }}
+                  >
+                    <GroupedNotificationView group={group} />
+                  </div>
+                ))
+              ) : (
+                <WotCollapsedReplies
+                  count={wotGroups.hidden.length}
+                  noun="notification"
+                  onShow={() => setShowWotNotifications(true)}
+                />
+              )
+            )}
             {hasNextPage && (
               <div ref={scrollRef} className="py-4">
                 {isFetchingNextPage && (
@@ -341,6 +491,7 @@ function DmNotificationRow({
   }, [otherPubkey]);
 
   const lastMessage = conversation.messages[conversation.messages.length - 1];
+  const now = useNow();
 
   return (
     <Link
@@ -353,7 +504,7 @@ function DmNotificationRow({
           <DmNotificationName pubkey={otherPubkey} />
           {lastMessage && (
             <span className="text-xs text-muted-foreground shrink-0">
-              {timeAgo(lastMessage.createdAt)}
+              {timeAgo(lastMessage.createdAt, now)}
             </span>
           )}
         </div>
@@ -427,6 +578,7 @@ function GroupChatNotificationRow({
 }: {
   group: import('@/lib/groupChatService').GroupChatGroup;
 }) {
+  const now = useNow();
   return (
     <Link
       to={`/groups?g=${encodeURIComponent(group.nostrGroupId)}`}
@@ -441,7 +593,7 @@ function GroupChatNotificationRow({
         <div className="flex items-center justify-between gap-2">
           <span className="font-semibold text-sm truncate">{group.name}</span>
           <span className="text-xs text-muted-foreground shrink-0">
-            {timeAgo(group.lastActivity / 1000)}
+            {timeAgo(group.lastActivity / 1000, now)}
           </span>
         </div>
         {group.description && (
@@ -769,6 +921,7 @@ function ZapRecipientCard({
   recipientPubkey: string;
   timestamp: number;
 }) {
+  const now = useNow();
   const recipient = useAuthor(recipientPubkey);
   const recipientMeta = recipient.data?.metadata;
   const recipientShape = getAvatarShape(recipientMeta);
@@ -831,7 +984,7 @@ function ZapRecipientCard({
                 <Nip05Badge nip05={recipientNip05} pubkey={recipientPubkey} />
               )}
               {recipientNip05 && recipientNip05Verified && <span className="shrink-0">·</span>}
-              <span className="shrink-0 whitespace-nowrap">{timeAgo(timestamp)}</span>
+              <span className="shrink-0 whitespace-nowrap">{timeAgo(timestamp, now)}</span>
             </div>
           </div>
         )}

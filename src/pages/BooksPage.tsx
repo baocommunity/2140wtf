@@ -19,6 +19,7 @@ import { usePrefetchBookSummaries } from "@/hooks/useBookSummary";
 import { useCurrentUser } from "@/hooks/useCurrentUser";
 import { useFeedTab } from "@/hooks/useFeedTab";
 import { useInfiniteScroll } from "@/hooks/useInfiniteScroll";
+import { useIsOnline } from "@/hooks/useIsOnline";
 import { usePageRefresh } from "@/hooks/usePageRefresh";
 import { deduplicateEvents } from "@/lib/deduplicateEvents";
 import type { ExtraKindDef } from "@/lib/extraKinds";
@@ -40,6 +41,7 @@ const booksDef: ExtraKindDef = {
 export function BooksPage() {
   const { config } = useAppContext();
   const { user } = useCurrentUser();
+  const isOnline = useIsOnline();
 
   const [activeTab, setActiveTab] = useFeedTab<FeedTab>("books", [
     "follows",
@@ -63,6 +65,10 @@ export function BooksPage() {
     fetchNextPage,
     hasNextPage,
     isFetchingNextPage,
+    isFetching,
+    isError,
+    isFetchNextPageError,
+    refetch,
   } = feedQuery;
 
   const { scrollRef } = useInfiniteScroll({
@@ -70,16 +76,24 @@ export function BooksPage() {
     isFetchingNextPage,
     fetchNextPage,
     pageCount: rawData?.pages?.length,
+    isError,
+    isFetchNextPageError,
   });
 
   const handleRefresh = usePageRefresh(["book-feed", activeTab]);
 
-  const events = deduplicateEvents(rawData?.pages);
+  const events = deduplicateEvents(rawData?.pages?.map((page) => page.events));
 
   // Batch-prefetch book metadata for all visible ISBNs (4 concurrent requests)
   usePrefetchBookSummaries(events);
 
   const showSkeleton = isPending || (isLoading && !rawData);
+
+  // Every loaded page timed out before any relay answered: zero book posts is
+  // a connection failure, not an empty shelf.
+  const relayUnreachable =
+    !!rawData?.pages?.length &&
+    rawData.pages.every((page) => page.relayReachable === false);
 
   return (
     <main className="pb-16 sidebar:pb-0">
@@ -116,7 +130,44 @@ export function BooksPage() {
               <BookFeedItemSkeleton key={i} />
             ))}
           </div>
-        ) : events.length > 0 ? (
+        ) : events.length === 0 ? (
+          isError ? (
+            <FeedEmptyState
+              message="Something went wrong loading books."
+              onRetry={() => refetch()}
+              isRetrying={isFetching}
+              isOffline={!isOnline}
+              onSwitchToGlobal={
+                activeTab === "follows" ? () => setActiveTab("global") : undefined
+              }
+            />
+          ) : relayUnreachable ? (
+            <FeedEmptyState
+              message={
+                activeTab === "follows"
+                  ? "Couldn't reach any relay, so book posts from people you follow didn't load. This may not mean there are none."
+                  : "Couldn't reach any relay, so book posts didn't load. This may not mean there are none."
+              }
+              onRetry={() => refetch()}
+              isRetrying={isFetching}
+              isOffline={!isOnline}
+              onSwitchToGlobal={
+                activeTab === "follows" ? () => setActiveTab("global") : undefined
+              }
+            />
+          ) : (
+            <FeedEmptyState
+              message={
+                activeTab === "follows"
+                  ? "No book posts from people you follow yet."
+                  : "No book posts or reviews found. Book-related posts tagged with #bookstr or referencing ISBNs will appear here."
+              }
+              onSwitchToGlobal={
+                activeTab === "follows" ? () => setActiveTab("global") : undefined
+              }
+            />
+          )
+        ) : (
           <div>
             {events.map((event) => (
               <BookFeedItem key={event.id} event={event} />
@@ -132,17 +183,6 @@ export function BooksPage() {
               </div>
             )}
           </div>
-        ) : (
-          <FeedEmptyState
-            message={
-              activeTab === "follows"
-                ? "No book posts from people you follow yet."
-                : "No book posts or reviews found. Book-related posts tagged with #bookstr or referencing ISBNs will appear here."
-            }
-            onSwitchToGlobal={
-              activeTab === "follows" ? () => setActiveTab("global") : undefined
-            }
-          />
         )}
       </PullToRefresh>
     </main>

@@ -1,5 +1,6 @@
 import { useQueries } from '@tanstack/react-query';
-import { baoPublicApiBase } from '@/lib/baoMarketApi';
+import { baoApiFetch } from '@/lib/baoMarketApi';
+import { baoMarketNetwork } from '@/lib/baoRelayMarkets';
 
 interface SmjOption {
   id: string;
@@ -80,8 +81,15 @@ export function buildSmjLiveMarket(
  */
 async function fetchSmjOdds(marketId: string, signal?: AbortSignal): Promise<SmjLiveMarket | null> {
   const encodedId = encodeURIComponent(marketId);
-  const res = await fetch(`${baoPublicApiBase()}/smj/${encodedId}`, { signal });
-  if (!res.ok) return null;
+  // baoApiFetch selects the active network's base (local proxy in dev) and
+  // applies the API circuit breaker — a direct public-base fetch is
+  // CORS-blocked on local origins and tripped the breaker's failure count.
+  let res: Response;
+  try {
+    res = await baoApiFetch(`/smj/${encodedId}`, signal);
+  } catch {
+    return null;
+  }
   const json = (await res.json()) as SmjDetailResponse;
   const options = json?.data?.options;
   if (!Array.isArray(options)) return null;
@@ -89,10 +97,66 @@ async function fetchSmjOdds(marketId: string, signal?: AbortSignal): Promise<Smj
   const live = buildSmjLiveMarket(options);
   if (live) return live;
 
-  const historyRes = await fetch(`${baoPublicApiBase()}/smj/${encodedId}/history`, { signal });
-  if (!historyRes.ok) return null;
+  let historyRes: Response;
+  try {
+    historyRes = await baoApiFetch(`/smj/${encodedId}/history`, signal);
+  } catch {
+    return null;
+  }
   const history = (await historyRes.json()) as SmjHistoryResponse;
   return buildSmjLiveMarket(options, Array.isArray(history.data?.bets) ? history.data.bets : []);
+}
+
+/** Bound concurrent `/smj/:id` requests: a scroll can mount dozens at once. */
+const MAX_CONCURRENT_SMJ_REQUESTS = 4;
+let activeSmjRequests = 0;
+const smjWaiters: Array<() => void> = [];
+
+function acquireSmjSlot(signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(new DOMException('Aborted', 'AbortError'));
+  }
+  if (activeSmjRequests < MAX_CONCURRENT_SMJ_REQUESTS) {
+    activeSmjRequests += 1;
+    return Promise.resolve();
+  }
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const grant = () => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener('abort', onAbort);
+      const index = smjWaiters.indexOf(grant);
+      if (index >= 0) smjWaiters.splice(index, 1);
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    smjWaiters.push(grant);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function releaseSmjSlot(): void {
+  const next = smjWaiters.shift();
+  if (next) next();
+  else activeSmjRequests = Math.max(0, activeSmjRequests - 1);
+}
+
+async function fetchSmjOddsLimited(
+  marketId: string,
+  signal?: AbortSignal,
+): Promise<SmjLiveMarket | null> {
+  await acquireSmjSlot(signal);
+  try {
+    return await fetchSmjOdds(marketId, signal);
+  } finally {
+    releaseSmjSlot();
+  }
 }
 
 /**
@@ -101,12 +165,17 @@ async function fetchSmjOdds(marketId: string, signal?: AbortSignal): Promise<Smj
  * /smj/:id endpoint carries the real pool distribution (e.g. 0/100 after
  * the first bet), so cards and dialogs show actual odds.
  */
-export function useBaoSmjOdds(marketIds: string[]): Record<string, SmjLiveMarket> {
+export function useBaoSmjOdds(
+  marketIds: string[],
+  options: { refetchInterval?: number } = {},
+): Record<string, SmjLiveMarket> {
   const results = useQueries({
     queries: marketIds.map((id) => ({
-      queryKey: ['bao-smj-odds', id],
-      queryFn: ({ signal }) => fetchSmjOdds(id, signal),
+      queryKey: ['bao-smj-odds', baoMarketNetwork(), id],
+      queryFn: ({ signal }) => fetchSmjOddsLimited(id, signal),
       staleTime: 30_000,
+      refetchInterval: options.refetchInterval,
+      refetchOnWindowFocus: true,
       retry: 1,
     })),
   });
@@ -132,13 +201,29 @@ export function withSmjOdds<T extends {
 ): T {
   const live = liveMarkets[market.marketId ?? ''];
   if (!live) return market;
+
+  let matched = 0;
+  const outcomes = market.outcomes.map((outcome) => {
+    const probability = live.odds[outcome.label.toLowerCase()];
+    if (probability === undefined) return outcome;
+    matched += 1;
+    return { ...outcome, probability };
+  });
+
+  // A pool exists but no label matched the market's outcomes: showing the
+  // API's fallback price as "live odds" would fabricate a 50/50.
+  if (matched === 0) {
+    return {
+      ...market,
+      oddsAvailable: false,
+      totalVolumeSats: live.totalPoolSats,
+    };
+  }
+
   return {
     ...market,
     oddsAvailable: true,
     totalVolumeSats: live.totalPoolSats,
-    outcomes: market.outcomes.map((o) => ({
-      ...o,
-      probability: live.odds[o.label.toLowerCase()] ?? o.probability,
-    })),
+    outcomes,
   };
 }

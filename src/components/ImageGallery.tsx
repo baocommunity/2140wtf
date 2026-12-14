@@ -1,6 +1,6 @@
 import { useState, useCallback, useEffect, useRef, useMemo } from 'react';
 import { createPortal } from 'react-dom';
-import { ChevronLeft, ChevronRight, X, Download } from 'lucide-react';
+import { ChevronLeft, ChevronRight, ImageOff, X, Download } from 'lucide-react';
 import { Blurhash } from 'react-blurhash';
 import { cn } from '@/lib/utils';
 import { isValidBlurhash } from '@/lib/blurhash';
@@ -184,12 +184,19 @@ function GridImage({
   blurhash?: string;
 }) {
   const [loaded, setLoaded] = useState(false);
+  const [failed, setFailed] = useState(false);
   const [probedAspectRatio, setProbedAspectRatio] = useState<string | undefined>(undefined);
   const imgRef = useRef<HTMLImageElement>(null);
-  const { src, onError } = useBlossomFallback(url);
+  const { src, onError: tryNextMirror } = useBlossomFallback(url);
+
+  // A new URL gets a fresh chance to load.
+  useEffect(() => {
+    setLoaded(false);
+    setFailed(false);
+  }, [url]);
 
   // If the image is already cached by the browser, onLoad may have
-  // fired before the ref was attached. Check on mount.
+  // fired before the ref was attached. Check on mount and after URL changes.
   useEffect(() => {
     if (imgRef.current?.complete && imgRef.current.naturalWidth > 0) {
       setLoaded(true);
@@ -198,7 +205,7 @@ function GridImage({
         if (w && h) setProbedAspectRatio(`${w} / ${h}`);
       }
     }
-  }, [dim]);
+  }, [dim, url]);
 
   const isSingle = visibleCount === 1;
 
@@ -237,7 +244,7 @@ function GridImage({
       onClick={onOpen}
     >
       {/* Placeholder shown while the image is loading */}
-      {!loaded && (
+      {!loaded && !failed && (
         isValidBlurhash(blurhash) ? (
           // Blurhash canvas fills the container via CSS — pass small integer decode
           // resolution; the canvas is stretched to 100%×100% by the style prop.
@@ -259,28 +266,44 @@ function GridImage({
           <Skeleton className="absolute inset-0 w-full h-full rounded-none" />
         )
       )}
-      <img
-        ref={imgRef}
-        src={src}
-        alt=""
-        width={dimensions?.width}
-        height={dimensions?.height}
-        className={cn(
-          'absolute inset-0 w-full h-full object-cover transition-all duration-300 hover:scale-[1.02]',
-          loaded ? 'opacity-100' : 'opacity-0',
-        )}
-        loading="lazy"
-        onLoad={(e) => {
-          setLoaded(true);
-          if (!dim) {
-            const img = e.currentTarget;
-            if (img.naturalWidth && img.naturalHeight) {
-              setProbedAspectRatio(`${img.naturalWidth} / ${img.naturalHeight}`);
+      {failed ? (
+        <div className="absolute inset-0 flex flex-col items-center justify-center gap-1 bg-muted text-muted-foreground">
+          <ImageOff className="size-5" />
+          <span className="text-xs">Image unavailable</span>
+        </div>
+      ) : (
+        <img
+          ref={imgRef}
+          src={src}
+          alt=""
+          width={dimensions?.width}
+          height={dimensions?.height}
+          className={cn(
+            'absolute inset-0 w-full h-full object-cover transition-all duration-300 hover:scale-[1.02]',
+            loaded ? 'opacity-100' : 'opacity-0',
+          )}
+          loading="lazy"
+          onLoad={(e) => {
+            setLoaded(true);
+            setFailed(false);
+            if (!dim) {
+              const img = e.currentTarget;
+              if (img.naturalWidth && img.naturalHeight) {
+                setProbedAspectRatio(`${img.naturalWidth} / ${img.naturalHeight}`);
+              }
             }
-          }
-        }}
-        onError={onError}
-      />
+          }}
+          onError={() => {
+            // Swap to the next Blossom mirror; when every candidate failed,
+            // stop the skeleton and show an honest placeholder.
+            if (tryNextMirror()) {
+              setLoaded(false);
+            } else {
+              setFailed(true);
+            }
+          }}
+        />
+      )}
       {/* "+N" overlay on last visible image */}
       {overflow > 0 && (
         <div className="absolute inset-0 bg-black/50 flex items-center justify-center backdrop-blur-[2px]">
@@ -335,8 +358,17 @@ export function Lightbox({ images, currentIndex, onClose, onNext, onPrev, mediaT
     setLoadedUrls((prev) => { const next = new Set(prev); next.add(url); return next; });
   }, []);
 
+  // Track terminal failures per URL so a media slot whose every mirror failed
+  // stops the spinner and shows an honest placeholder instead of spinning
+  // forever behind an invisible <img>.
+  const [failedUrls, setFailedUrls] = useState<Set<string>>(new Set());
+  const markFailed = useCallback((url: string) => {
+    setFailedUrls((prev) => { const next = new Set(prev); next.add(url); return next; });
+  }, []);
+
   const currentUrl = images[currentIndex];
   const isLoaded = loadedUrls.has(currentUrl);
+  const isFailed = failedUrls.has(currentUrl);
   const hasMultiple = images.length > 1;
   const canGoNext = currentIndex < images.length - 1;
   const canGoPrev = currentIndex > 0;
@@ -613,7 +645,7 @@ export function Lightbox({ images, currentIndex, onClose, onNext, onPrev, mediaT
                 )}
                 style={{ transform: `translateX(${initialX}px)` }}
               >
-                {isCurrent && !isLoaded && (mediaTypes?.[i] ?? 'image') === 'image' && (
+                {isCurrent && !isLoaded && !isFailed && (mediaTypes?.[i] ?? 'image') === 'image' && (
                   <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
                     <div className="size-8 border-2 border-white/20 border-t-white/80 rounded-full animate-spin" />
                   </div>
@@ -625,6 +657,7 @@ export function Lightbox({ images, currentIndex, onClose, onNext, onPrev, mediaT
                   isActive={isCurrent}
                   isLoaded={isCurrent ? isLoaded : true}
                   onLoad={markLoaded}
+                  onFailed={markFailed}
                   onSwipeBlocked={() => { dragX.current = null; axis.current = null; }}
                   onZoomChange={(zoomed) => { childZoomedRef.current = zoomed; }}
                 />
@@ -658,16 +691,19 @@ const MIN_SCALE = 1;
 const MAX_SCALE = 8;
 
 /** Lightbox image with pinch/wheel zoom and pan support. */
-function LightboxImage({ url, isLoaded, onLoad, onSwipeBlocked, onZoomChange }: {
+function LightboxImage({ url, isLoaded, onLoad, onFailed, onSwipeBlocked, onZoomChange }: {
   url: string;
   isLoaded: boolean;
   onLoad: (url: string) => void;
+  /** Called once every mirror has failed, so the parent can stop the spinner. */
+  onFailed?: (url: string) => void;
   /** Called when a horizontal swipe is intercepted by pan (image is zoomed). */
   onSwipeBlocked?: () => void;
   /** Called when the image zoom state changes (zoomed in or back to 1x). */
   onZoomChange?: (zoomed: boolean) => void;
 }) {
   const { src, onError } = useBlossomFallback(url);
+  const [failed, setFailed] = useState(false);
   const imgRef = useRef<HTMLImageElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
 
@@ -686,6 +722,21 @@ function LightboxImage({ url, isLoaded, onLoad, onSwipeBlocked, onZoomChange }: 
   const mouseDrag = useRef<{ x: number; y: number; panX: number; panY: number } | null>(null);
 
   const handleLoaded = useCallback(() => onLoad(url), [onLoad, url]);
+
+  // A fresh URL (or a new mirror) gets a fresh chance to load.
+  useEffect(() => {
+    setFailed(false);
+  }, [url, src]);
+
+  /** Try the next mirror; when none are left, render a terminal placeholder. */
+  const handleError = useCallback(() => {
+    if (onError()) {
+      setFailed(false);
+    } else {
+      setFailed(true);
+      onFailed?.(url);
+    }
+  }, [onError, onFailed, url]);
 
   // If the image is already cached, onLoad may not fire — check on mount.
   useEffect(() => {
@@ -879,18 +930,25 @@ function LightboxImage({ url, isLoaded, onLoad, onSwipeBlocked, onZoomChange }: 
       style={{ cursor: scale.current > 1 ? 'grab' : 'default' }}
     >
       <div ref={wrapRef} style={{ transformOrigin: 'center center', willChange: 'transform', width: '100%', height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-        <img
-          ref={imgRef}
-          src={src}
-          alt=""
-          className={cn(
-            'block max-w-full max-h-full object-contain select-none transition-opacity duration-300',
-            isLoaded ? 'opacity-100' : 'opacity-0',
-          )}
-          onLoad={handleLoaded}
-          onError={onError}
-          draggable={false}
-        />
+        {failed ? (
+          <div className="flex flex-col items-center justify-center gap-2 text-white/60">
+            <ImageOff className="size-8" />
+            <span className="text-sm">Image unavailable</span>
+          </div>
+        ) : (
+          <img
+            ref={imgRef}
+            src={src}
+            alt=""
+            className={cn(
+              'block max-w-full max-h-full object-contain select-none transition-opacity duration-300',
+              isLoaded ? 'opacity-100' : 'opacity-0',
+            )}
+            onLoad={handleLoaded}
+            onError={handleError}
+            draggable={false}
+          />
+        )}
       </div>
     </div>
   );
@@ -903,6 +961,7 @@ function LightboxSlot({
   meta,
   isLoaded,
   onLoad,
+  onFailed,
   onSwipeBlocked,
   onZoomChange,
 }: {
@@ -912,6 +971,7 @@ function LightboxSlot({
   isActive: boolean;
   isLoaded: boolean;
   onLoad: (url: string) => void;
+  onFailed?: (url: string) => void;
   onSwipeBlocked?: () => void;
   onZoomChange?: (zoomed: boolean) => void;
 }) {
@@ -949,5 +1009,5 @@ function LightboxSlot({
       </div>
     );
   }
-  return <LightboxImage url={url} isLoaded={isLoaded} onLoad={onLoad} onSwipeBlocked={onSwipeBlocked} onZoomChange={onZoomChange} />;
+  return <LightboxImage url={url} isLoaded={isLoaded} onLoad={onLoad} onFailed={onFailed} onSwipeBlocked={onSwipeBlocked} onZoomChange={onZoomChange} />;
 }

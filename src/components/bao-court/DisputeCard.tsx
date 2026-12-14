@@ -6,11 +6,19 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import type { BaoCourtDispute } from "@/hooks/useBaoCourtDisputes";
+import type { CourtConfirmationStatus } from "@/hooks/useCourtConfirmations";
+import { ConfirmationStatusRow } from "./ConfirmationStatusRow";
 
 interface DisputeCardProps {
   dispute: BaoCourtDispute;
   onSelect: (dispute: BaoCourtDispute) => void;
   disabled?: boolean;
+  /** Observed universal-confirmation status, when the caller subscribes. */
+  confirmation?: CourtConfirmationStatus | null;
+  /** The confirmation read failed (not the same as "no confirmation"). */
+  confirmationError?: boolean;
+  /** Retry the confirmation read. */
+  onRetryConfirmation?: () => void;
 }
 
 function formatDeadline(timestamp: number): string {
@@ -27,7 +35,14 @@ function truncatePubkey(pubkey: string): string {
   return `${pubkey.slice(0, 6)}…${pubkey.slice(-6)}`;
 }
 
-export const DisputeCard = memo(function DisputeCard({ dispute, onSelect, disabled }: DisputeCardProps) {
+export const DisputeCard = memo(function DisputeCard({
+  dispute,
+  onSelect,
+  disabled,
+  confirmation,
+  confirmationError,
+  onRetryConfirmation,
+}: DisputeCardProps) {
   return (
     <Card className="flex flex-col hover:border-primary/50 transition-colors">
       <CardHeader>
@@ -65,6 +80,12 @@ export const DisputeCard = memo(function DisputeCard({ dispute, onSelect, disabl
             {formatDeadline(dispute.deadline)}
           </span>
         </div>
+
+        <ConfirmationStatusRow
+          status={confirmation}
+          error={confirmationError}
+          onRetry={onRetryConfirmation}
+        />
 
         <div className="mt-auto">
           <Button size="sm" className="w-full" onClick={() => onSelect(dispute)} disabled={disabled}>

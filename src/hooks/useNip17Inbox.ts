@@ -1,7 +1,7 @@
 import { useNostr } from '@nostrify/react';
 import { useQuery } from '@tanstack/react-query';
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import type { NostrEvent } from '@nostrify/nostrify';
+import type { NostrEvent, NostrFilter } from '@nostrify/nostrify';
 
 import { useAppContext } from '@/hooks/useAppContext';
 import { useCurrentUser } from '@/hooks/useCurrentUser';
@@ -35,9 +35,24 @@ const GIFT_WRAP_MAX_AGE_SECONDS = 2 * 24 * 60 * 60;
 const LIVE_RESUBSCRIBE_DELAY_MS = 3_000;
 /** Upper bound on inbox sockets — dedup keeps priority order intact. */
 const INBOX_MAX_RELAYS = 16;
+/**
+ * Deadline for a single backfill page. A page that only resolves because this
+ * fired never reached EOSE on any relay — NPool.query() resolves empty on a
+ * silent timeout, which is otherwise indistinguishable from an empty inbox.
+ */
+const BACKFILL_PAGE_TIMEOUT_MS = 9_000;
 
 function isValidRelayUrl(url: string): boolean {
   return /^wss?:\/\//.test(url);
+}
+
+/**
+ * Human-readable reason for a failed inbox read. Aborts are filtered out by
+ * the caller before this runs, so any error here is a genuine failure.
+ */
+function describeReadError(error: unknown): string {
+  if (error instanceof Error && error.message.trim()) return error.message;
+  return 'The relay network could not be reached';
 }
 
 function sleep(ms: number, signal: AbortSignal): Promise<void> {
@@ -68,6 +83,10 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
  * EOSE (+ grace), so its result is timing-dependent. The backfill paginates
  * backwards with `until` cursors until the inbox is exhausted.
  *
+ * Read honesty: every page is bounded by its own deadline and only EOSE
+ * counts as reachable. `NPool.query()` resolves empty on a silent timeout, so
+ * without this a dead relay set would render as "No messages yet".
+ *
  * Liveness: NPool forwards CLOSED only when every relay closes, after which
  * the generator ends; the live subscription re-opens with a fresh cursor so
  * a network blip cannot silently stop delivery.
@@ -78,6 +97,19 @@ export function useNip17Inbox() {
   const { config } = useAppContext();
   const [conversations, setConversations] = useState<Map<string, Nip17Conversation>>(new Map());
   const [isLoading, setIsLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  /**
+   * False when the backfill ended without every page reaching EOSE — no relay
+   * answered, or one stopped answering mid-pagination. With zero conversations
+   * that must render as a failed read, not "no messages yet".
+   */
+  const [relayReachable, setRelayReachable] = useState(true);
+  // Bumping this token restarts the effect (backfill + live subscription).
+  const [reloadToken, setReloadToken] = useState(0);
+
+  const retry = useCallback(() => {
+    setReloadToken((token) => token + 1);
+  }, []);
 
   const defaultRelays = useMemo(() => {
     const configured =
@@ -139,6 +171,8 @@ export function useNip17Inbox() {
     if (!user || !user.signer.nip44) {
       setConversations(new Map());
       setIsLoading(false);
+      setLoadError(null);
+      setRelayReachable(true);
       return;
     }
 
@@ -186,22 +220,66 @@ export function useNip17Inbox() {
 
     (async () => {
       setIsLoading(true);
+      setLoadError(null);
+      setRelayReachable(true);
       const pool = readRelays ? nostr.group(readRelays) : nostr;
+      let readCompleted = false;
+      // Every page must reach EOSE. A page that resolves only because our own
+      // deadline fired means the relay set never answered.
+      let everyPageReachedEose = true;
+
+      /**
+       * One bounded backfill page.
+       *
+       * The abort signal is the caller's (unmount / effect restart) combined
+       * with a per-page deadline, so a hung relay set cannot block the read
+       * forever. Only our deadline flips reachability: an unmount abort is a
+       * cancelled read, not evidence the relays are down.
+       */
+      async function fetchBackfillPage(filter: NostrFilter): Promise<NostrEvent[]> {
+        const page = new AbortController();
+        const timer = setTimeout(() => page.abort(), BACKFILL_PAGE_TIMEOUT_MS);
+        try {
+          const events = await pool.query([filter], {
+            signal: AbortSignal.any([ac.signal, page.signal]),
+          });
+          // Resolved before our deadline → at least one relay reached EOSE.
+          if (page.signal.aborted) everyPageReachedEose = false;
+          return events;
+        } catch (error) {
+          // Our deadline aborted a read that rejected instead of resolving
+          // partial results. That is an unreachable page, not a thrown read.
+          if (page.signal.aborted && !ac.signal.aborted) {
+            everyPageReachedEose = false;
+            return [];
+          }
+          throw error;
+        } finally {
+          clearTimeout(timer);
+        }
+      }
 
       try {
         // Complete backwards-paginated backfill (not a single racy page).
         for await (const wrap of paginateBackfill(
-          (filter) => pool.query([filter], { signal: ac.signal }),
+          fetchBackfillPage,
           { pubkey: user.pubkey, kind: GIFT_WRAP_KIND },
         )) {
           if (!alive) return;
           await processWrap(wrap);
         }
-      } catch {
-        // Abort expected on unmount.
+        readCompleted = true;
+      } catch (error) {
+        // Aborts are expected on unmount or when the effect restarts.
+        if (!alive || ac.signal.aborted) return;
+        // A thrown read means no relay completed the query — an empty inbox
+        // cannot be claimed. Partial conversations are still kept and shown.
+        setLoadError(describeReadError(error));
       }
 
-      if (alive) setIsLoading(false);
+      if (!alive) return;
+      setRelayReachable(readCompleted && everyPageReachedEose);
+      setIsLoading(false);
 
       // Live subscription. Back-dating cover: a wrap published at time T
       // carries created_at ≥ T − 2d, so `since = backfillStart − 2d` sees
@@ -224,8 +302,13 @@ export function useNip17Inbox() {
               break;
             }
           }
-        } catch {
-          // Abort expected on unmount; otherwise fall through and retry.
+        } catch (error) {
+          // Abort expected on unmount; otherwise keep retrying below. A live
+          // socket failure after a completed backfill is NOT a failed read:
+          // the inbox snapshot was reachable, so it must not be relabelled as
+          // an error (that would turn a genuinely empty inbox into a failure).
+          if (!alive || ac.signal.aborted) break;
+          if (!readCompleted) setLoadError(describeReadError(error));
         }
         if (!alive || ac.signal.aborted) break;
         await sleep(LIVE_RESUBSCRIBE_DELAY_MS, ac.signal);
@@ -236,7 +319,7 @@ export function useNip17Inbox() {
       alive = false;
       ac.abort();
     };
-  }, [nostr, user, readRelays]);
+  }, [nostr, user, readRelays, reloadToken]);
 
   const addMessage = useCallback((message: Nip17Message) => {
     if (!user) return;
@@ -272,5 +355,5 @@ export function useNip17Inbox() {
     [conversations],
   );
 
-  return { conversations: conversationList, isLoading, addMessage };
+  return { conversations: conversationList, isLoading, loadError, relayReachable, retry, addMessage };
 }

@@ -23,6 +23,7 @@
  */
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  DEFAULT_VERIFICATION_MODEL,
   fetchContributions,
   fetchVerificationModels,
   railLabel,
@@ -45,7 +46,7 @@ import type { CampaignBreakdown } from './campaignBreakdown';
 import { errorMessage } from '../../lib/errors';
 import { safeExplorerHref } from '../../lib/safeUrl';
 import { BTC_TESTNET4_RAIL, TESTNET4_NO_VALUE_BADGE } from '../../lib/testnet4Rail';
-import { isDemoNetwork } from '../../lib/fundNetwork';
+import { fundUniverseLabel, isDemoNetwork } from '../../lib/fundNetwork';
 import '../../theme/newspaperTheme.css';
 
 /**
@@ -136,7 +137,10 @@ export function PledgeModal({
         setJudgeModel((prev) => prev || r.defaultModel);
       })
       .catch(() => {
-        /* registry unreachable - contribution proceeds with server default */
+        /* Registry unreachable: the contribution proceeds with the SERVER
+           default. Mirror that default in the picker instead of leaving the
+           select blank with no model selected. */
+        if (!cancelled) setJudgeModel((prev) => prev || DEFAULT_VERIFICATION_MODEL);
       });
     return () => {
       cancelled = true;
@@ -571,7 +575,7 @@ export function PledgeModal({
           {/* NOTE: no text-transform here - the E2E scripts assert the exact
               mixed-case strings via innerText.includes(). */}
           <h2 className="text-lg font-bold tracking-wide" style={{ color: 'var(--np-ink)', fontFamily: 'var(--np-font-serif)' }}>
-            {mainnetCashu ? 'Fund with real Cashu (mainnet)' : 'Fund this project (testnet)'}
+            {mainnetCashu ? 'Fund with real Cashu (mainnet)' : `Fund this project (${fundUniverseLabel()})`}
           </h2>
           <button type="button" onClick={requestClose} aria-label="Close"
             className="border px-2 py-0.5 text-xs uppercase tracking-widest"
@@ -622,7 +626,7 @@ export function PledgeModal({
               className="mt-4 w-full border px-4 py-2 text-xs font-bold uppercase tracking-widest"
               style={{ borderColor: 'var(--np-rule)', background: 'var(--np-ink)', color: 'var(--np-bg)' }}
             >
-              {mainnetCashu ? 'Fund with real Cashu (mainnet)' : 'Fund this project (testnet)'}
+              {mainnetCashu ? 'Fund with real Cashu (mainnet)' : `Fund this project (${fundUniverseLabel()})`}
             </button>
           </div>
         )}
@@ -786,11 +790,23 @@ export function PledgeModal({
                     AI judge vote (pledges ≥ 1,000 sats)
                   </span>
                   <select value={judgeModel} onChange={(e) => setJudgeModel(e.target.value)}
+                    data-testid="pledge-judge-model"
                     className="mt-1 w-full border px-2 py-1.5 text-sm outline-none" style={{ borderColor: 'var(--np-rule)' }}>
-                    {models.map((m) => (
-                      <option key={m.id} value={m.id}>{m.name}</option>
-                    ))}
+                    {models.length === 0 ? (
+                      // Registry unreachable: still show the server default the
+                      // pledge will use, rather than an empty dropdown.
+                      <option value={DEFAULT_VERIFICATION_MODEL}>Server default ({DEFAULT_VERIFICATION_MODEL})</option>
+                    ) : (
+                      models.map((m) => (
+                        <option key={m.id} value={m.id}>{m.name}</option>
+                      ))
+                    )}
                   </select>
+                  {models.length === 0 && (
+                    <span className="mt-1 block text-[10px]" style={{ color: 'var(--np-muted)' }}>
+                      Judge registry unreachable — your pledge uses the server&apos;s default model.
+                    </span>
+                  )}
                   <span className="mt-1 block text-[10px]" style={{ color: 'var(--np-muted)' }}>
                     Your sats-weighted vote picks which AI model verifies delivery.
                   </span>
@@ -843,7 +859,7 @@ export function PledgeModal({
               <button type="submit" disabled={busy || (!mainnetCashu && configuredRails.length === 0)}
                 className="border px-4 py-1.5 text-xs font-bold uppercase tracking-widest disabled:opacity-50"
                 style={{ borderColor: 'var(--np-rule)', background: 'var(--np-ink)', color: 'var(--np-bg)' }}>
-                {busy ? 'Working…' : mainnetCashu ? 'Issue real token' : 'Pledge (testnet)'}
+                {busy ? 'Working…' : mainnetCashu ? 'Issue real token' : `Pledge (${fundUniverseLabel().toLowerCase()})`}
               </button>
             </div>
           </form>

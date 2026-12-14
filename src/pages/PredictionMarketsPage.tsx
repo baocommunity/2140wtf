@@ -37,9 +37,12 @@ import { CreateBaoMarketDialog } from "@/components/CreateBaoMarketDialog";
 import { MyTradesSection } from "@/components/MyTradesSection";
 import { cn } from "@/lib/utils";
 import { isAgenticMarketCategory, isPickerMarketCategory, marketRowCategory } from "@/lib/marketCategories";
+import { formatMarketEndUtc } from "@/lib/marketEnd";
 import { openUrl } from "@/lib/downloadFile";
 import { mergeApiAndRelayMarkets, type RelayMergedMarket } from "@/lib/baoRelayMarkets";
 import { getBaoNetwork, setBaoNetwork } from "@/lib/baoNetwork";
+import { isMarketListed, isMarketOpen, marketStatusLabel } from "@/lib/baoMarketState";
+import { orderBinaryOutcomes } from "@/lib/baoMarketOutcomes";
 import type { BaoMarket } from "@/lib/baoMarketParser";
 
 const SORT_OPTIONS = [
@@ -47,15 +50,6 @@ const SORT_OPTIONS = [
   { value: "ending-soon", label: "Ending soon" },
   { value: "highest-probability", label: "Highest probability" },
 ];
-
-function formatEndDate(timestamp: number): string {
-  if (!timestamp || timestamp <= 0) return "No end date";
-  return new Date(timestamp * 1000).toLocaleDateString(undefined, {
-    year: "numeric",
-    month: "short",
-    day: "numeric",
-  });
-}
 
 /** "5mo" / "30d"-style duration between creation and market end. */
 function formatDuration(createdAt: number, endTime: number): string {
@@ -115,9 +109,15 @@ const MarketCard = memo(function MarketCard({
   onSelect: (market: RelayMergedMarket, outcomeLabel?: string) => void;
 }) {
   const isBinary = market.outcomes.length === 2;
-  const [yesOutcome, noOutcome] = isBinary ? market.outcomes : [undefined, undefined];
+  // Resolve YES/NO by label: outcome order is not guaranteed (demo rows are
+  // opt0/opt1, testnet rows YES/NO), and `outcomes[0]` was labelled YES even
+  // when it was the NO side.
+  const [yesOutcome, noOutcome] = isBinary
+    ? orderBinaryOutcomes(market.outcomes)
+    : [undefined, undefined];
   const yesPct = yesOutcome ? Math.round((yesOutcome.probability || 0) * 100) : 0;
   const noPct = noOutcome ? Math.round((noOutcome.probability || 0) * 100) : 100 - yesPct;
+  const open = isMarketOpen(market, Math.floor(Date.now() / 1000));
 
   return (
     <Card
@@ -153,8 +153,12 @@ const MarketCard = memo(function MarketCard({
           {isBinary && market.oddsAvailable ? (
             <>
               <div className="flex justify-between text-xs font-semibold tabular-nums">
-                <span className="text-amber-600 dark:text-amber-400">YES {yesPct}%</span>
-                <span className="text-muted-foreground">NO {noPct}%</span>
+                <span className="text-amber-600 dark:text-amber-400">
+                  {yesOutcome?.label ?? 'YES'} {yesPct}%
+                </span>
+                <span className="text-muted-foreground">
+                  {noOutcome?.label ?? 'NO'} {noPct}%
+                </span>
               </div>
               <div className="flex h-2 w-full overflow-hidden rounded-full bg-muted">
                 <div className="bg-amber-500" style={{ width: `${yesPct}%` }} />
@@ -199,7 +203,13 @@ const MarketCard = memo(function MarketCard({
           <Button variant="outline" size="sm" onClick={() => onSelect(market)}>
             Details
           </Button>
-          {isBinary ? (
+          {!open ? (
+            // "Show resolved" intentionally reveals closed markets. They must
+            // not still advertise Buy buttons for a market that cannot trade.
+            <Button variant="outline" size="sm" className="col-span-2" disabled>
+              {marketStatusLabel(market)}
+            </Button>
+          ) : isBinary ? (
             <>
               <Button
                 size="sm"
@@ -228,12 +238,28 @@ const MarketCard = memo(function MarketCard({
           <span className="rounded border border-border px-1.5 py-0.5 tabular-nums">
             {formatDuration(market.createdAt, market.endTime)}
           </span>
-          <span className="tabular-nums">Ends {formatEndDate(market.endTime)}</span>
+          <span className="tabular-nums">
+            {market.endTime > 0
+              ? `${open ? 'Ends' : 'Ended'} ${formatMarketEndUtc(market.endTime)}`
+              : 'No end date'}
+          </span>
         </div>
-        <div className="flex flex-wrap gap-x-3 text-[11px] font-medium tabular-nums text-muted-foreground">
-          <span>Vol {market.totalVolumeSats === undefined ? '—' : `${formatCompactNumber(market.totalVolumeSats)} sats`}</span>
-          <span>{market.tradeCount === undefined ? '— trades' : `${formatCompactNumber(market.tradeCount)} trades`}</span>
-        </div>
+        {/* Stats. Relay-fallback markets (API outage) have no volume or trade
+            count at all — printing "Vol —  — trades" made every card look
+            broken, so the row is omitted when neither number is known. */}
+        {(market.totalVolumeSats !== undefined || market.tradeCount !== undefined) && (
+          <div className="flex flex-wrap gap-x-3 text-[11px] font-medium tabular-nums text-muted-foreground">
+            {market.totalVolumeSats !== undefined && (
+              <span>Vol {formatCompactNumber(market.totalVolumeSats)} sats</span>
+            )}
+            {market.tradeCount !== undefined && (
+              <span>
+                {formatCompactNumber(market.tradeCount)}{' '}
+                {market.tradeCount === 1 ? 'trade' : 'trades'}
+              </span>
+            )}
+          </div>
+        )}
       </CardContent>
     </Card>
   );
@@ -241,8 +267,9 @@ const MarketCard = memo(function MarketCard({
 
 export function PredictionMarketsPage(): React.JSX.Element {
   const { config } = useAppContext();
-  // "all" — the catalogue no longer carries a `mining` category, and a default
-  // that is absent from the live category list filters every market out.
+  // Default "all": demo's catalogue is a handful of slugs, Public Testnet's
+  // is mining-heavy (42 hashrate markets live 2026-11-24). Pinning a slug
+  // that the current network does not serve filters the grid to empty.
   const [category, setCategory] = useState("all");
   const [search, setSearch] = useState("");
   const [sort, setSort] = useState("newest");
@@ -270,7 +297,7 @@ export function PredictionMarketsPage(): React.JSX.Element {
   const [visibleCount, setVisibleCount] = useState(INITIAL_VISIBLE);
   const gridSentinelRef = useRef<HTMLDivElement | null>(null);
   const [selectedMarket, setSelectedMarket] = useState<BaoMarket | null>(null);
-  const [initialOutcome, setInitialOutcome] = useState<string | null>(null);
+  const [initialOutcome, setInitialOutcome] = useState<string | null | undefined>(undefined);
   const [createOpen, setCreateOpen] = useState(false);
   const [searchParams, setSearchParams] = useSearchParams();
   const selectedMarketId = searchParams.get("market");
@@ -304,7 +331,9 @@ export function PredictionMarketsPage(): React.JSX.Element {
     () => visibleMarkets.filter((m) => m.poolModel === 'smj').map((m) => m.marketId),
     [visibleMarkets],
   );
-  const smjOdds = useBaoSmjOdds(smjIds);
+  // 60s refresh: useBaoSmjOdds caps in-flight requests, but a long scroll can
+  // still mount many markets; halving the cadence halves total requests.
+  const smjOdds = useBaoSmjOdds(smjIds, { refetchInterval: 60_000 });
   const marketsWithOdds = useMemo(
     () => mergedMarkets.map((m) => {
       // SMJ markets without a funded parimutuel pool must not show the API's
@@ -321,19 +350,41 @@ export function PredictionMarketsPage(): React.JSX.Element {
 
   const activeMarkets = useMemo(() => {
     return marketsWithOdds.filter((m) => {
-      if (m.state === 'ended') return false;
       // ₿AO Fund milestone markets live on the ₿AO Fund page, not here.
       // `fundraiser` is only a query alias — the API files these rows under
       // `bao-fund`, so the previous `=== 'fundraiser'` guard never matched and
       // 110 untraded milestone markets flooded the default (all-categories) grid.
       if (isAgenticMarketCategory(m.category)) return false;
-      if (!showResolved) {
-        if (m.state !== 'active') return false;
-        if (m.endTime > 0 && m.endTime < now) return false;
-      }
-      return true;
+      // Active markets only, plus genuinely settled rows (resolved/expired)
+      // when the toggle is on. The old `showResolved` branch admitted every
+      // status except "ended" — cancelled, rejected_quality and pending rows
+      // rendered as tradable markets that had supposedly resolved.
+      return isMarketListed(m, showResolved, now);
     });
   }, [marketsWithOdds, showResolved, now]);
+
+  // Category counts shown in the picker. The catalogue's `count` and
+  // `active_count` both describe active markets (verified live 2026-12-05),
+  // so they under-report the resolved view. When "Show resolved" is on, count
+  // the rows actually listed instead of advertising a stale active-only total.
+  const categoryCount = useMemo(() => {
+    const map = new Map<string, number>();
+    if (showResolved) {
+      for (const m of activeMarkets) {
+        if (!m.category) continue;
+        map.set(m.category, (map.get(m.category) ?? 0) + 1);
+      }
+      return map;
+    }
+    for (const c of apiCategories) {
+      if (!isPickerMarketCategory(c.slug)) continue;
+      const key = marketRowCategory(c.slug);
+      // max, not sum: `fundraiser` is a UNION over `angor`, so adding both
+      // counts would double-count the same rows.
+      map.set(key, Math.max(map.get(key) ?? 0, c.active_count));
+    }
+    return map;
+  }, [apiCategories, activeMarkets, showResolved]);
 
   // Category picker: the API catalog (with live counts), falling back to the
   // categories present in the loaded markets when the catalog is unavailable.
@@ -347,11 +398,9 @@ export function PredictionMarketsPage(): React.JSX.Element {
       const byRowCategory = new Map<string, number>();
       for (const c of apiCategories) {
         if (!isPickerMarketCategory(c.slug)) continue;
-        const count = showResolved ? c.count : c.active_count;
-        if (count <= 0) continue;
         const value = marketRowCategory(c.slug);
-        // max, not sum: `fundraiser` is a UNION over `angor`, so adding both
-        // counts would double-count the same rows.
+        const count = categoryCount.get(value) ?? 0;
+        if (count <= 0) continue;
         byRowCategory.set(value, Math.max(byRowCategory.get(value) ?? 0, count));
       }
       const visible = [...byRowCategory.entries()]
@@ -364,18 +413,7 @@ export function PredictionMarketsPage(): React.JSX.Element {
       if (m.category) set.add(m.category);
     }
     return ['all', ...Array.from(set).sort()];
-  }, [apiCategories, activeMarkets, showResolved]);
-
-  const categoryCount = useMemo(() => {
-    const map = new Map<string, number>();
-    for (const c of apiCategories) {
-      if (!isPickerMarketCategory(c.slug)) continue;
-      const key = marketRowCategory(c.slug);
-      const count = showResolved ? c.count : c.active_count;
-      map.set(key, Math.max(map.get(key) ?? 0, count));
-    }
-    return map;
-  }, [apiCategories, showResolved]);
+  }, [apiCategories, activeMarkets, categoryCount]);
 
   const filteredAndSorted = useMemo(() => {
     const q = search.toLowerCase().trim();
@@ -491,7 +529,7 @@ export function PredictionMarketsPage(): React.JSX.Element {
       <MarketCard
         key={market.marketId}
         market={market}
-        onSelect={(m, outcomeLabel) => { setSelectedMarket(m); setInitialOutcome(outcomeLabel ?? null); }}
+        onSelect={(m, outcomeLabel) => { setSelectedMarket(m); setInitialOutcome(outcomeLabel); }}
       />
     ));
   }, [isLoading, filteredAndSorted, visibleCount, error, refetch, apiUnavailable]);
@@ -534,12 +572,14 @@ export function PredictionMarketsPage(): React.JSX.Element {
         )}
 
         <MyTradesSection
-          onOpenMarket={(market, position) => {
+          onOpenMarket={(market, position, outcomeLabel) => {
             if (market) {
               setSelectedMarket(market);
-              setInitialOutcome(position?.outcome_id ?? null);
+              setInitialOutcome(outcomeLabel);
             } else if (position) {
-              setInitialOutcome(position.outcome_id ?? null);
+              // `outcomeLabel` is null when the bet's side could not be
+              // resolved; the dialog must stay unselected rather than guess.
+              setInitialOutcome(outcomeLabel);
               setSearchParams((prev) => {
                 const next = new URLSearchParams(prev);
                 next.set('market', position.market_id);
@@ -656,16 +696,19 @@ export function PredictionMarketsPage(): React.JSX.Element {
         <Alert>
           <Info className="size-4" />
           <AlertDescription>
-            Practice with dummy bitcoin in demo mode; claim testnet bitcoin by visiting{' '}
+            {network === 'testnet'
+              ? 'Public Testnet — testnet sats only, never real Bitcoin. Deposit and trade on '
+              : 'Practice with dummy bitcoin in demo mode; claim testnet bitcoin by visiting '}
             <button
               type="button"
-              onClick={() => openUrl("https://bao.markets")}
+              onClick={() => openUrl(network === 'testnet' ? "https://bao.markets/testnet/markets" : "https://bao.markets")}
               className="text-primary hover:underline bg-transparent border-none p-0"
             >
-              https://bao.markets
+              {network === 'testnet' ? 'https://bao.markets/testnet/markets' : 'https://bao.markets'}
             </button>
-            . Learn how to use all bitcoin networks: lightning, ecash, liquid, ark, spark and all
-            other layers of BTC tech that make it stronger faster and private without risk.
+            {network === 'testnet'
+              ? '. Trades settle through an on-chain covenant or escrow deposit.'
+              : '. Learn how to use all bitcoin networks: lightning, ecash, liquid, ark, spark and all layers of BTC tech that make it stronger faster and private without risk.'}
           </AlertDescription>
         </Alert>
 
@@ -698,7 +741,7 @@ export function PredictionMarketsPage(): React.JSX.Element {
         onOpenChange={(open) => {
           if (!open) {
             setSelectedMarket(null);
-            setInitialOutcome(null);
+            setInitialOutcome(undefined);
             if (selectedMarketId) {
               const next = new URLSearchParams(searchParams);
               next.delete("market");

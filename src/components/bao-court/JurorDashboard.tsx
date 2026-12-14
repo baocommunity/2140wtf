@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Gavel, List, Settings, Beaker } from "lucide-react";
 
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -9,6 +9,12 @@ import { Badge } from "@/components/ui/badge";
 
 import { useBaoCourtDisputes, type BaoCourtDispute } from "@/hooks/useBaoCourtDisputes";
 import { useBaoCourtSelection } from "@/hooks/useBaoCourtSelection";
+import { useCourtConfirmations } from "@/hooks/useCourtConfirmations";
+import { useCurrentUser } from "@/hooks/useCurrentUser";
+import { useJurorBadges } from "@/hooks/useJurorBadges";
+import { useMySummons } from "@/hooks/useMySummons";
+import { BAO_COURT_RELAY } from "@/lib/baoCourtRelays";
+import { SummonsNoticeCard } from "./SummonsNoticeCard";
 import { DisputeCard } from "./DisputeCard";
 import { JurorRegistrationCard } from "./JurorRegistrationCard";
 import { JurorSessionModal } from "./JurorSessionModal";
@@ -34,14 +40,36 @@ interface DemoSession {
 }
 
 export function JurorDashboard({ settings, onSettingsChange }: JurorDashboardProps) {
-  const { data: disputes = [], isLoading } = useBaoCourtDisputes();
+  const { data: disputes = [], isLoading, isError, refetch } = useBaoCourtDisputes();
+  // The dashboard's disputes come from the court relay (markets). The
+  // confirmation read must use the SAME relay - the default `baoRelayUrl()`
+  // follows the fund universe and reads relay.bao.fund on testnet, where these
+  // dispute ids have no confirmations at all.
+  const {
+    statuses: confirmationStatuses,
+    isError: confirmationError,
+    refetch: refetchConfirmations,
+  } = useCourtConfirmations({ relayUrl: BAO_COURT_RELAY });
+  const { user } = useCurrentUser();
+  const jurorBadges = useJurorBadges(user?.pubkey);
   const [selectedDispute, setSelectedDispute] = useState<BaoCourtDispute | null>(null);
   const [demoSession, setDemoSession] = useState<DemoSession | null>(null);
   const [sessionOpen, setSessionOpen] = useState(false);
 
   const realSelection = useBaoCourtSelection(selectedDispute?.disputeId);
+  const mySummons = useMySummons();
 
-  const openDisputes = disputes.filter((d) => d.status === "open");
+  // A cached dispute object must not keep a past-deadline case in "Open
+  // disputes": re-evaluate the clock while the tab is open.
+  const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
+  useEffect(() => {
+    const iv = setInterval(() => setNowSec(Math.floor(Date.now() / 1000)), 30_000);
+    return () => clearInterval(iv);
+  }, []);
+
+  const openDisputes = disputes.filter(
+    (d) => d.deadline <= 0 || nowSec <= d.deadline,
+  );
 
   const handleStartSession = (dispute: BaoCourtDispute) => {
     setSelectedDispute(dispute);
@@ -92,12 +120,31 @@ export function JurorDashboard({ settings, onSettingsChange }: JurorDashboardPro
           <List className="size-4" />
           <span className="hidden sm:inline">My Jury Duty</span>
           <span className="sm:hidden">Jury</span>
+          {mySummons.unreadCount > 0 && (
+            <Badge className="px-1.5 min-w-5 justify-center bg-amber-500 hover:bg-amber-500 text-black">
+              {mySummons.unreadCount}
+            </Badge>
+          )}
         </TabsTrigger>
         <TabsTrigger value="settings" className="gap-2">
           <Settings className="size-4" />
           <span>Settings</span>
         </TabsTrigger>
       </TabsList>
+
+      {/* R1 summons notification surface: #p-tagged 39002/38026 summons with a
+          one-click §6 ack — rostered jurors no longer discover summons by
+          clicking around. */}
+      <div className="mt-4">
+        <SummonsNoticeCard
+          notices={mySummons.summons}
+          ackedEventIds={mySummons.ackedEventIds}
+          pendingAckEventId={mySummons.pendingAckEventId}
+          ackError={mySummons.ackError}
+          onAck={(notice) => void mySummons.ackSummons(notice)}
+          onDismiss={mySummons.markSeen}
+        />
+      </div>
 
       {settings.demoMode ? (
         <TabsContent value="lobby" className="mt-4 space-y-4">
@@ -121,6 +168,18 @@ export function JurorDashboard({ settings, onSettingsChange }: JurorDashboardPro
                 </Card>
               ))}
             </div>
+          ) : isError ? (
+            <Card className="border-dashed border-destructive/40">
+              <CardContent className="py-12 px-8 text-center space-y-3">
+                <p className="text-muted-foreground max-w-sm mx-auto" role="alert">
+                  Could not load court disputes from the court relay. This is a
+                  fetch failure - it is not a statement that no dispute is open.
+                </p>
+                <Button variant="outline" size="sm" onClick={() => void refetch()}>
+                  Retry
+                </Button>
+              </CardContent>
+            </Card>
           ) : openDisputes.length === 0 ? (
             <Card className="border-dashed">
               <CardContent className="py-12 px-8 text-center">
@@ -137,6 +196,9 @@ export function JurorDashboard({ settings, onSettingsChange }: JurorDashboardPro
                   key={dispute.disputeId}
                   dispute={dispute}
                   onSelect={handleStartSession}
+                  confirmation={confirmationStatuses.get(dispute.disputeId)}
+                  confirmationError={confirmationError}
+                  onRetryConfirmation={refetchConfirmations}
                 />
               ))}
             </div>
@@ -145,6 +207,16 @@ export function JurorDashboard({ settings, onSettingsChange }: JurorDashboardPro
       )}
 
       <TabsContent value="sessions" className="mt-4 space-y-4">
+        {jurorBadges.length > 0 && (
+          <div className="flex flex-wrap items-center gap-2" data-testid="juror-badges">
+            <span className="text-sm text-muted-foreground">Juror badges (self-reported):</span>
+            {jurorBadges.map((badge) => (
+              <Badge key={badge.eventId} variant="secondary" title={`Awarded ${new Date(badge.awardedAt * 1000).toLocaleString()}`}>
+                {badge.name}
+              </Badge>
+            ))}
+          </div>
+        )}
         {activeSession ? (
           <Card>
             <CardContent className="p-4 space-y-3">

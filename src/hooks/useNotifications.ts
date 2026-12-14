@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNostr } from '@nostrify/react';
 import { useInfiniteQuery, useQueryClient } from '@tanstack/react-query';
 import { Capacitor } from '@capacitor/core';
@@ -9,8 +9,13 @@ import { useEncryptedSettings } from './useEncryptedSettings';
 import { useFollowList } from './useFollowActions';
 import { useReadNotificationIds, getLocalNotificationsCursor, setLocalNotificationsCursor } from './useReadNotificationIds';
 import { ALL_NOTIFICATION_KINDS, getEnabledNotificationKinds } from '@/lib/notificationKinds';
+import { queryWithReachability } from '@/lib/relayQuery';
+import { toast } from '@/hooks/useToast';
 
 const PAGE_SIZE = 20;
+
+/** Deadline for each notifications page; the pool resolves partial/empty on timeout. */
+const NOTIFICATIONS_TIMEOUT_MS = 5_000;
 
 export interface NotificationItem {
   /** The notification event (kind 1, 6, 16, 7, 8, 9735, 8333, 9802, 1111, 1222, or 1244). */
@@ -57,6 +62,8 @@ interface NotificationPage {
   items: NotificationItem[];
   /** Oldest event timestamp in this page, used for cursor-based pagination. */
   oldestTimestamp: number;
+  /** False when this page's read timed out before any relay answered. */
+  relayReachable: boolean;
 }
 
 export interface NotificationData {
@@ -76,6 +83,21 @@ export interface NotificationData {
   isLoading: boolean;
   /** Whether the query has completed at least once. */
   hasFetched: boolean;
+  /** True when the notifications query failed (relay error/timeout). */
+  isError: boolean;
+  /**
+   * Whether every notifications page completed before its deadline. False
+   * with zero items means no relay answered — not a genuinely empty inbox.
+   */
+  relayReachable: boolean | undefined;
+  /** The error that caused the failed notifications query, if any. */
+  error: Error | null;
+  /** Retry the notifications query after a failure. */
+  refetch: () => void;
+  /** Non-null when "mark all as read" could not be synced to encrypted settings. */
+  markAsReadError: Error | null;
+  /** Retry only the failed encrypted-settings write from "mark all as read". */
+  retryMarkAsRead: () => Promise<void>;
   /** Whether more pages are available. */
   hasNextPage: boolean;
   /** Whether a next page is currently being fetched. */
@@ -217,7 +239,7 @@ export function useNotifications(): NotificationData {
   const infiniteQuery = useInfiniteQuery<NotificationPage, Error>({
     queryKey: ['notifications', user?.pubkey ?? '', kindsKey, authorsKey],
     queryFn: async ({ pageParam, signal }) => {
-      if (!user) return { items: [], oldestTimestamp: Math.floor(Date.now() / 1000) };
+      if (!user) return { items: [], oldestTimestamp: Math.floor(Date.now() / 1000), relayReachable: true };
 
       const filter: Record<string, unknown> = {
         kinds: enabledKinds,
@@ -231,10 +253,16 @@ export function useNotifications(): NotificationData {
         filter.until = pageParam;
       }
 
-      const events = await nostr.query(
-        [filter as { kinds: number[]; '#p': string[]; limit: number; authors?: string[]; until?: number }],
-        { signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]) },
+      const read = await queryWithReachability(
+        (readSignal) =>
+          nostr.query(
+            [filter as { kinds: number[]; '#p': string[]; limit: number; authors?: string[]; until?: number }],
+            { signal: readSignal },
+          ),
+        signal,
+        NOTIFICATIONS_TIMEOUT_MS,
       );
+      const events = read.data;
 
       const rawEvents = Array.isArray(events) ? events : [];
 
@@ -318,7 +346,7 @@ export function useNotifications(): NotificationData {
         return [{ event: ev, referencedEvent }];
       });
 
-      return { items, oldestTimestamp };
+      return { items, oldestTimestamp, relayReachable: read.relayReachable };
     },
     getNextPageParam: (lastPage) => {
       if (!lastPage || lastPage.items.length === 0) return undefined;
@@ -327,13 +355,19 @@ export function useNotifications(): NotificationData {
     initialPageParam: undefined as number | undefined,
     enabled: !!user,
     staleTime: 30_000,
-    refetchInterval: Capacitor.isNativePlatform() ? false : 60_000,
+    // Poll as a fallback on native too: push can be denied, expired, or
+    // delayed, and the page must still update.
+    refetchInterval: Capacitor.isNativePlatform() ? 5 * 60_000 : 60_000,
+    refetchIntervalInBackground: false,
   });
 
   const {
     data,
     isLoading,
     isFetched,
+    isError,
+    error,
+    refetch,
     hasNextPage,
     isFetchingNextPage,
     fetchNextPage,
@@ -387,6 +421,12 @@ export function useNotifications(): NotificationData {
     });
   }, [data?.pages]);
 
+  // Any page that reached a relay proves the inbox was actually read.
+  const relayReachable = useMemo(
+    () => (data?.pages ? data.pages.some((page) => page.relayReachable) : undefined),
+    [data?.pages],
+  );
+
   // Only use cursor if settings have actually loaded, otherwise null.
   // The local cursor is the durable per-device floor: it survives signer
   // failures (the synced write needs NIP-44) and app restarts.
@@ -424,25 +464,21 @@ export function useNotifications(): NotificationData {
     [items, newNotificationIds],
   );
 
-  // Mark all current notifications as read by updating the cursor
-  const markAsRead = useCallback(async () => {
-    if (!user || items.length === 0 || notificationsCursor === null) return;
+  // Set when the remote cursor write fails after the local cursor was saved.
+  // The read state is still cleared on this device, but it will not sync —
+  // surface that instead of reporting a silent success.
+  const [markAsReadError, setMarkAsReadError] = useState<Error | null>(null);
+  // Cursor value that still needs to reach encrypted settings. Kept after a
+  // failed write so "Try again" can resume the sync even though the local
+  // cursor already advanced (which makes markAsRead's early-return fire).
+  const pendingSyncCursor = useRef<number | null>(null);
 
-    const newestTimestamp = Math.max(...items.map((item) => item.event.created_at));
-
-    if (newestTimestamp <= notificationsCursor) return;
-
-    // Update optimistic cursor immediately so unread state clears before
-    // the query cache updates, preventing re-trigger loops.
-    optimisticCursor.current = newestTimestamp;
-    // Persist locally FIRST — durable even if the synced write below fails
-    // (signer unavailable/denied), so the counter stays cleared on restart.
-    setLocalNotificationsCursor(user.pubkey, newestTimestamp);
-
+  // Write the read cursor to encrypted settings and clear the local UI state
+  // on success. Shared by markAsRead and retryMarkAsRead.
+  const syncCursorToAccount = useCallback(async (cursor: number) => {
+    if (!user) return;
     try {
-      await updateSettings.mutateAsync({
-        notificationsCursor: newestTimestamp,
-      });
+      await updateSettings.mutateAsync({ notificationsCursor: cursor });
       // Immediately clear the nav dot — use setQueriesData with a partial key
       // match because useHasUnreadNotifications uses a 4-element key
       // ['notifications-unread', pubkey, kindsKey, authorsKey] and setQueryData
@@ -462,12 +498,51 @@ export function useNotifications(): NotificationData {
       );
       // The cursor now covers every individually-read notification too.
       clearReadIds();
+      pendingSyncCursor.current = null;
+      setMarkAsReadError(null);
     } catch (error) {
-      console.error('Failed to mark notifications as read:', error);
-      optimisticCursor.current = null;
+      const failure = error instanceof Error ? error : new Error(String(error));
+      console.error('Failed to mark notifications as read:', failure);
+      setMarkAsReadError(failure);
+      // The local cursor already cleared the badge on this device, so this is
+      // not a total loss — but the cross-device read state did NOT sync.
+      toast({
+        title: 'Could not sync read state',
+        description: 'Notifications are marked read on this device, but the change could not be saved to your account. Try again to sync it across devices.',
+        variant: 'destructive',
+      });
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [user?.pubkey, items.length, notificationsCursor]);
+  }, [user?.pubkey, queryClient, clearReadIds]);
+
+  // Mark all current notifications as read by updating the cursor
+  const markAsRead = useCallback(async () => {
+    if (!user || items.length === 0 || notificationsCursor === null) return;
+
+    const newestTimestamp = Math.max(...items.map((item) => item.event.created_at));
+
+    if (newestTimestamp <= notificationsCursor) return;
+
+    // Update optimistic cursor immediately so unread state clears before
+    // the query cache updates, preventing re-trigger loops.
+    optimisticCursor.current = newestTimestamp;
+    setMarkAsReadError(null);
+    // Persist locally FIRST — durable even if the synced write below fails
+    // (signer unavailable/denied), so the counter stays cleared on restart.
+    setLocalNotificationsCursor(user.pubkey, newestTimestamp);
+    pendingSyncCursor.current = newestTimestamp;
+
+    await syncCursorToAccount(newestTimestamp);
+    // Keep the unread dot cleared even if the sync failed; the local cursor
+    // is durable. A failed sync is surfaced via markAsReadError + toast.
+    optimisticCursor.current = null;
+  }, [user, items, notificationsCursor, syncCursorToAccount]);
+
+  // Retry only the remote write after a failed "mark all as read".
+  const retryMarkAsRead = useCallback(async () => {
+    if (pendingSyncCursor.current === null) return;
+    await syncCursorToAccount(pendingSyncCursor.current);
+  }, [syncCursorToAccount]);
 
   return {
     items,
@@ -476,8 +551,14 @@ export function useNotifications(): NotificationData {
     hasUnread,
     markAsRead,
     markIdsRead,
+    markAsReadError,
+    retryMarkAsRead,
     isLoading,
     hasFetched: isFetched,
+    isError,
+    relayReachable,
+    error: error ?? null,
+    refetch: () => { void refetch(); },
     hasNextPage: hasNextPage ?? false,
     isFetchingNextPage,
     fetchNextPage,

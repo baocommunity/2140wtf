@@ -36,6 +36,7 @@ export {
   verifyFinalSignature,
   verifySchnorr,
   createProofOfKnowledge,
+  dkgPokDomain,
   verifyProofOfKnowledge,
   frost,
 } from './crypto';
@@ -266,6 +267,28 @@ export {
 } from './courtOutbox';
 
 export {
+  COURT_AUDIT_KIND,
+  COURT_AUDIT_VERSION,
+  COURT_AUDIT_GENESIS_HASH,
+  COURT_AUDIT_DETAILS_DOMAIN,
+  CourtAuditError,
+  buildCourtAuditEventTemplate,
+  verifyCourtAuditEvent,
+  appendCourtAuditEvent,
+  verifyCourtAuditChain,
+  localCourtAuditSigner,
+  hashCourtAuditDetails,
+  type CourtAuditErrorCode,
+  type CourtAuditSigner,
+  type CourtAuditHead,
+  type CourtAuditInput,
+  type CourtAuditRecord,
+  type CourtAuditAppendResult,
+  type CourtAuditVerifyOptions,
+  type CourtAuditChainVerification,
+} from './courtAudit';
+
+export {
   COURT_KEEPER_DESIGNATION_DOMAIN,
   COURT_KEEPER_COMMITMENT_DOMAIN,
   COURT_KEEPER_STREAM_DOMAIN,
@@ -413,11 +436,47 @@ export {
   computeRequiredBond,
   createBaoMempoolVerifier,
   createEsploraVerifier,
+  BOND_NETWORKS,
+  BOND_RAILS,
+  UNBONDED,
+  formatCourtBondRef,
+  parseCourtBondRef,
+  type BondNetwork,
+  type BondRail,
+  type CourtBondRef,
   type UtxoInfo,
   type BondVerificationResult,
   type BondVerifier,
   type VerifyBondOptions,
 } from './bondVerification';
+
+// --- Ceremony core: replay collapse + shared invariants ---------------------
+
+export {
+  collapseSignedRecords,
+  signedRecordIdentity,
+  type SignedRecordIdentity,
+  type CollapsedSignedRecords,
+} from './courtCeremonyCore';
+
+// --- Ceremony bond gate (pluggable, host-verified) ---------------------------
+
+export {
+  BOND_CHECK_ENV,
+  BOND_CHECK_MAX_OUTPUT_BYTES,
+  bondIdentity,
+  normaliseBondProofRef,
+  buildBondCheckArgs,
+  parseBondCheckOutput,
+  gateRosterOnBonds,
+  type BondCheckExpectation,
+  type BondCheckRequest,
+  type BondCheckVerdict,
+  type BondGateRefusal,
+  type JurorBondClaim,
+  type JurorBondVerdict,
+  type RosterBondGate,
+} from './bondCheckGate';
 
 export {
   ALPHA_INCOHERENT,
@@ -470,6 +529,8 @@ export {
 export {
   buildMultisigScript,
   buildTaprootLeaves,
+  buildCourtJudgeLeaf,
+  isCourtJudgeLeaf,
   p2wshProgram,
   p2wshAddress,
   taprootProgram,
@@ -484,6 +545,9 @@ export {
   pushHex,
   type MultiSigParams,
   type TaprootEscrowParams,
+  type CourtJudgeLeafParams,
+  type CourtJudgeLeaf,
+  type JudgeLeafSecondSignature,
   type LiquidNetworkParams,
   type LiquidUtxo,
   type LiquidRecipient,
@@ -513,6 +577,7 @@ export {
   deriveSelectionSeed,
   jurorRandomValue,
   quadraticPriority,
+  weightedPriority,
   filterEligibleJurors,
   selectJury,
   selectJuryWithBackups,
@@ -524,7 +589,14 @@ export {
 export {
   validateAttestationEvent,
   verifyRawSignature,
+  COURT_SIGNER_SET_DOMAIN,
+  hashSignerSetRoot,
+  CourtSignerSetError,
+  validateAttestationEventV2,
+  validateCourtAttestation,
   type ValidationResult,
+  type AttestationValidationContext,
+  type AttestationV2ValidationContext,
 } from './validator';
 
 export {
@@ -553,3 +625,165 @@ export {
   type FrostAppealWatcherCallbacks,
   type FrostAppealResolution,
 } from './appealWatcher';
+
+export {
+  COURT_CONFIRMATION_DOMAIN,
+  CourtConfirmationTransitionError,
+  challengerEscalationEvent,
+  confirmSupermajority,
+  createCourtConfirmationMachine,
+  hashCourtConfirmation,
+  hostEscalationEvent,
+  reduceCourtConfirmationMachine,
+  type CourtConfirmationPhase,
+  type CourtConfirmationFailure,
+  type CourtConfirmationRecord,
+  type CourtChallengeRecord,
+  type CourtMassVoteRecord,
+  type CourtClawbackFlag,
+  type CourtRoundOutcomeRecord,
+  type CourtEscalationAuthority,
+  type CourtEscalationRecord,
+  type CourtConfirmationVerdict,
+  type CourtConfirmationMachineState,
+  type CourtConfirmationMachineEvent,
+  type CourtConfirmationStateProjection,
+} from './courtConfirmationMachine';
+
+export {
+  captureProbability,
+  quorumCapCorrection,
+  type AdversaryWeightShare,
+  type CaptureProbability,
+} from './quorumEconomics';
+
+export {
+  COURT_ESCALATION_REQUEST_DOMAIN,
+  COURT_ESCALATION_REQUEST_VERSION,
+  MAX_ESCALATION_REQUEST_ROUND,
+  MAX_ESCALATION_CASE_ID_BYTES,
+  buildCourtEscalationRequest,
+  courtEscalationRequestPreimage,
+  courtEscalationRequestSignedContent,
+  escalationRequestBindingFromSignedEvent,
+  escalationRequestToMachineEvent,
+  hashCourtEscalationRequest,
+  parseCourtEscalationRequest,
+  serializeCourtEscalationRequest,
+  type CourtEscalationBinding,
+  type CourtEscalationRequest,
+  type CourtEscalationRequestEvent,
+} from './courtEscalationRequest';
+
+export {
+  ladderSignBoundary,
+  deriveMaxLadderRounds,
+  deriveLadderFlipRound,
+  escalationOptionEv,
+  ladderCapWithinBound,
+  escalationBondMultiple,
+  cumulativeLadderBondMultiple,
+  type LadderParameters,
+} from './ladderEconomics';
+
+export {
+  PENALTY_AGING_LAMBDA,
+  PENALTY_AGING_HALF_LIFE_EPOCHS,
+  DEFAULT_MIN_WEIGHT_FACTOR,
+  agePenalties,
+  pairedJurorWeight,
+  type PenaltyRecord,
+} from './penaltyAging';
+
+export {
+  BAO_COURT_BATCH_ATTESTATION_KIND,
+  buildBatchMerkleTree,
+  buildBatchMerkleProof,
+  buildBatchMerkleProofs,
+  hashBatchManifest,
+  buildBatchAttestationEvent,
+  validateBatchAttestationEvent,
+  verifyCaseInBatch,
+  type BatchMerkleProof,
+} from './batchAttestation';
+
+export {
+  SIGNING_JOURNAL_DOMAIN,
+  AttributionError,
+  buildSigningJournal,
+  hashSigningJournal,
+  verifyAggregateAttribution,
+  type AggregateSignature,
+  type AttributionFailure,
+  type AttributionResult,
+  type JournalCommitment,
+  type JournalPartial,
+  type SigningJournal,
+  type SigningJournalInput,
+} from './attribution';
+
+export {
+  COURT_EPOCH_COHORT_DOMAIN,
+  COURT_EPOCH_HANDOFF_DOMAIN,
+  CourtEpochCohortError,
+  createCourtEpochCohort,
+  hashCourtEpochCohort,
+  hashCourtEpochHandoff,
+  assertEpochRotationOrdering,
+  type CourtEpochCohort,
+} from './epochCohort';
+
+export {
+  ATTESTATION_MESSAGE_DOMAIN_V2,
+  ATTESTATION_V2_FIELD_TAGS,
+  buildAttestationMessageV2,
+  type AttestationV2Field,
+} from './crypto';
+
+export {
+  BAOLQ_DOMAIN_V1,
+  BAOLQ_DOMAIN_V2,
+  BAO_POOL_ESCROW_V2_CONTRACT,
+  POOL_COMMIT_PREFIX_MAX_BYTES,
+  POOL_CHUNK_SIGN_KIND,
+  poolCommitPrefix,
+  poolRootBE,
+  outcomeCommitment,
+  poolClaimCommitment,
+  poolRefundCommitment,
+  poolChunkOutpointBytes,
+  poolChunkId,
+  poolChunkCommitment,
+  poolChunkCommitmentForTable,
+  verifyPoolChunkSignature,
+  assertPoolChunkSignRequest,
+  poolChunkSignCommitment,
+  poolChunkSignBindingKey,
+  type PoolPayoutSlot,
+  type PoolChunkOutpoint,
+  type PoolOutcomeCommitmentParams,
+  type PoolChunkCommitmentParams,
+  type PoolChunkSignFields,
+  type PoolChunkSignRequest,
+} from './liquidPoolCommitment';
+
+// --- Unified error taxonomy (v0.10.1) ----------------------------------------
+
+export {
+  CourtError,
+  CourtArgumentError,
+  CourtDkgError,
+  IndependentDkgError,
+  IndependentSigningError,
+  FrostSigningError,
+  CourtSelectionError,
+  EscrowLedgerError,
+  LnHoldLedgerError,
+  LnRailError,
+  LiquidEscrowError,
+  TaprootSpendError,
+  CourtCryptoError,
+  CourtSignerError,
+  AppealError,
+} from './errors';
+export type { CourtErrorOptions } from './errors';

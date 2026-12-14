@@ -25,9 +25,11 @@ import {
   type FeedItem,
 } from '@/lib/feedUtils';
 import { isReplyEvent } from '@/lib/nostrEvents';
+import { queryWithReachability } from '@/lib/relayQuery';
 import { getStorageKey } from '@/lib/storageKey';
 import { FEED_TOPICS } from '@/lib/feedTopics';
 import { interleaveFeedAuthors } from '@/lib/feedDiversity';
+import { chunkAuthors, queryByAuthors } from '@/lib/nostrBatchQuery';
 import type { NostrEvent, NostrFilter } from '@nostrify/nostrify';
 
 const PAGE_SIZE = 15;
@@ -39,6 +41,13 @@ const GUEST_DISCOVERY_PAGE_SIZE = 30;
  * will be discarded. This prevents large time gaps in the visible feed.
  */
 const OVER_FETCH_MULTIPLIER = 3;
+
+/**
+ * Deadline for one feed page's relay read. The primary read reports whether it
+ * beat this deadline (`relayReachable`); follow-up reads on the same page use
+ * the same budget so a dead relay set can never hang a page.
+ */
+const FEED_READ_TIMEOUT_MS = 8000;
 
 /** Build the union of all topic tags for the unified "All" feed. */
 function getAllTopicTags(): string[] {
@@ -61,6 +70,13 @@ interface FeedPage {
   oldestQueryTimestamp: number;
   /** Number of valid events returned by the relay (before client-side filtering). */
   rawCount: number;
+  /**
+   * False when the page's primary read hit our deadline before any relay
+   * answered, so an empty `items` is a connection failure — not evidence that
+   * nothing exists. True when a relay answered (possibly with zero events), or
+   * when the page never needed a relay read (empty follows/loved list).
+   */
+  relayReachable: boolean;
 }
 
 interface UseFeedOptions {
@@ -143,7 +159,25 @@ async function filterBlockedDomainAuthors(
   }
 
   try {
-    const metadataEvents = await nostr.query([{ kinds: [0], authors, limit: Math.min(500, Math.max(100, authors.length * 4)) }], { signal });
+    // Chunk the authors: a single kind-0 filter naming every author on a busy
+    // page is the same relay-rejected shape the feed queries had.
+    const metadataResults = await Promise.allSettled(
+      chunkAuthors(authors).map((chunk) =>
+        nostr.query(
+          [
+            {
+              kinds: [0],
+              authors: chunk,
+              limit: Math.min(500, Math.max(100, chunk.length * 4)),
+            },
+          ],
+          { signal },
+        ),
+      ),
+    );
+    const metadataEvents = metadataResults.flatMap((result) =>
+      result.status === 'fulfilled' ? result.value : [],
+    );
     const blockedAuthors = new Set([
       ...cachedBlockedAuthors,
       ...getBlockedFeedAuthorPubkeys(metadataEvents),
@@ -272,9 +306,17 @@ export function useFeed(tab: 'all' | 'follows' | 'loved' | 'global' | 'communiti
     // synchronously — the encrypted settings sync at ~5s only calls
     // updateConfig if values actually differ (NostrSync changed guard).
     queryKey: ['feed', tab, user?.pubkey ?? '', kindsKey, tagFiltersKey, communityPubkeys, feedSettings.followsFeedShowReplies, mutedKey],
-    queryFn: async ({ pageParam }) => {
-      const signal = AbortSignal.timeout(8000);
+    queryFn: async ({ pageParam, signal }) => {
       const now = Math.floor(Date.now() / 1000);
+
+      // The primary relay read owns its own deadline so a timeout is reported
+      // as `relayReachable: false` instead of a silent empty page. Follow-up
+      // reads on the same page (author metadata, wrapper targets) get a
+      // deadline derived from the query signal so they can never hang.
+      const readPage = (run: (readSignal: AbortSignal) => Promise<NostrEvent[]>) =>
+        queryWithReachability(run, signal, FEED_READ_TIMEOUT_MS);
+      const followUpSignal = () =>
+        AbortSignal.any([signal, AbortSignal.timeout(FEED_READ_TIMEOUT_MS)]);
 
       /** Seed the `['event', id]` query cache with events we already have in hand. */
       function cacheEvents(items: FeedItem[]): void {
@@ -303,19 +345,26 @@ export function useFeed(tab: 'all' | 'follows' | 'loved' | 'global' | 'communiti
         if (user && followList !== undefined) {
           const follows = excludeMuted(followList);
           if (follows.length > 0) {
-            filters.push({ kinds: authorKinds, authors: [...follows, user.pubkey], limit: fetchLimit });
+            // Chunked: one oversized author filter is rejected by some relays.
+            for (const chunk of chunkAuthors([...follows, user.pubkey])) {
+              filters.push({ kinds: authorKinds, authors: chunk, limit: fetchLimit });
+            }
           }
         }
 
         if (user && lovedPubkeys !== undefined) {
           const loved = excludeMuted(lovedPubkeys);
           if (loved.length > 0) {
-            filters.push({ kinds: postKinds, authors: loved, limit: fetchLimit });
+            for (const chunk of chunkAuthors(loved)) {
+              filters.push({ kinds: postKinds, authors: chunk, limit: fetchLimit });
+            }
           }
         }
 
         if (communityPubkeys.length > 0) {
-          filters.push({ kinds: authorKinds, authors: communityPubkeys, limit: fetchLimit });
+          for (const chunk of chunkAuthors(communityPubkeys)) {
+            filters.push({ kinds: authorKinds, authors: chunk, limit: fetchLimit });
+          }
         }
 
         const discoveryPageSize = user ? PAGE_SIZE : GUEST_DISCOVERY_PAGE_SIZE;
@@ -338,18 +387,19 @@ export function useFeed(tab: 'all' | 'follows' | 'loved' | 'global' | 'communiti
           }
         }
 
-        const rawEvents = filters.length > 0
-          ? await nostr.query(filters as NostrFilter[], { signal })
-          : [];
+        const read = filters.length > 0
+          ? await readPage((readSignal) => nostr.query(filters as NostrFilter[], { signal: readSignal }))
+          : { data: [] as NostrEvent[], relayReachable: true };
 
+        const rawEvents = read.data;
         const validEvents = rawEvents.filter((ev) => ev.created_at <= now);
-        const domainFilteredEvents = await filterBlockedDomainAuthors(validEvents, nostr, queryClient, signal);
+        const domainFilteredEvents = await filterBlockedDomainAuthors(validEvents, nostr, queryClient, followUpSignal());
         const oldestQueryTimestamp = getPaginationCursor(validEvents);
 
         // Drop Mastodon / ActivityPub bridged content from the default feed.
         const filteredEvents = domainFilteredEvents.filter((ev) => !isMastodonBridgeEvent(ev));
 
-        const items = await buildFeedItems(filteredEvents, nostr, signal);
+        const items = await buildFeedItems(filteredEvents, nostr, followUpSignal());
         let dedupedItems = dedupeFeedItems(items);
 
         if (!showReplies) {
@@ -359,25 +409,45 @@ export function useFeed(tab: 'all' | 'follows' | 'loved' | 'global' | 'communiti
         }
 
         // Sort newest-first in case the relay returned interleaved filter results.
-        dedupedItems.sort((a, b) => b.event.created_at - a.event.created_at);
+        dedupedItems.sort((a, b) => b.sortTimestamp - a.sortTimestamp);
         if (!user) dedupedItems = interleaveFeedAuthors(dedupedItems);
 
-        cacheEvents(dedupedItems);
-        return { items: dedupedItems, oldestQueryTimestamp, rawCount: validEvents.length };
+        // Chunked author filters can return chunks × limit events. Return one
+        // page and advance the cursor from that page, not from the whole union
+        // (which would skip everything between).
+        const pageItems = dedupedItems.slice(0, fetchLimit);
+        const pageCursor =
+          pageItems.length > 0
+            ? Math.min(...pageItems.map((item) => item.sortTimestamp))
+            : oldestQueryTimestamp;
+
+        cacheEvents(pageItems);
+        return {
+          items: pageItems,
+          oldestQueryTimestamp: pageCursor,
+          rawCount: pageItems.length,
+          relayReachable: read.relayReachable,
+        };
       } else if (tab === 'communities' && communityPubkeys.length > 0) {
         // Communities feed — posts from community members with NIP-05 verification
         const fetchLimit = !feedSettings.followsFeedShowReplies ? PAGE_SIZE * OVER_FETCH_MULTIPLIER : PAGE_SIZE;
-        const filter: Record<string, unknown> = { kinds: allKinds, authors: communityPubkeys, limit: fetchLimit, ...tagFilters };
-        if (pageParam) {
-          filter.until = pageParam;
-        }
+        const filter = {
+          kinds: allKinds,
+          limit: fetchLimit,
+          ...tagFilters,
+          ...(pageParam ? { until: pageParam } : {}),
+        } as NostrFilter;
 
-        const rawEvents = await nostr.query(
-          [filter as { kinds: number[]; authors: string[]; limit: number; until?: number }],
-          { signal },
+        let partialRead = false;
+        const read = await readPage((readSignal) =>
+          queryByAuthors(nostr, filter, communityPubkeys, readSignal, {
+            onPartial: () => {
+              partialRead = true;
+            },
+          }),
         );
 
-        const events = rawEvents;
+        const events = read.data;
 
         // Get the community domain for verification
         let communityDomain = '';
@@ -391,14 +461,23 @@ export function useFeed(tab: 'all' | 'follows' | 'loved' | 'global' | 'communiti
           // Fall through - no domain verification
         }
 
-        // Fetch kind 0 metadata for all authors to verify NIP-05
+        // Fetch kind 0 metadata for all authors to verify NIP-05, chunked for
+        // the same relay author-limit reason.
         const authorPubkeys = [...new Set(events.map(e => e.pubkey))];
-        const metadataEvents = authorPubkeys.length > 0
-          ? await nostr.query(
-              [{ kinds: [0], authors: authorPubkeys }],
-              { signal },
-            )
-          : [];
+        let metadataEvents: NostrEvent[] = [];
+        if (authorPubkeys.length > 0) {
+          const results = await Promise.allSettled(
+            chunkAuthors(authorPubkeys).map((chunk) =>
+              nostr.query(
+                [{ kinds: [0], authors: chunk }],
+                { signal: followUpSignal() },
+              ),
+            ),
+          );
+          metadataEvents = results.flatMap((result) =>
+            result.status === 'fulfilled' ? result.value : [],
+          );
+        }
 
         // Seed the author query cache from the metadata we already fetched
         // for NIP-05 verification, so downstream useAuthor() calls are instant.
@@ -442,7 +521,7 @@ export function useFeed(tab: 'all' | 'follows' | 'loved' | 'global' | 'communiti
 
         // Unwrap reposts / reactions / zaps so the target event renders
         // with the wrapper as an overlay header.
-        const items = await buildFeedItems(validFilteredEvents, nostr, signal);
+        const items = await buildFeedItems(validFilteredEvents, nostr, followUpSignal());
 
         let dedupedItems = dedupeFeedItems(items);
 
@@ -458,7 +537,12 @@ export function useFeed(tab: 'all' | 'follows' | 'loved' | 'global' | 'communiti
         // when NoteCard components mount.
         cacheEvents(dedupedItems);
 
-        return { items: dedupedItems, oldestQueryTimestamp, rawCount: validFilteredEvents.length };
+        return {
+          items: dedupedItems,
+          oldestQueryTimestamp,
+          rawCount: validFilteredEvents.length,
+          relayReachable: read.relayReachable && !partialRead,
+        };
       } else if (tab === 'loved' && user && lovedPubkeys !== undefined) {
         // Loved feed — posts and extra kinds from people on the user's Love
         // List (kind 15683), minus anyone also muted (mute wins). Reposts and
@@ -469,28 +553,38 @@ export function useFeed(tab: 'all' | 'follows' | 'loved' | 'global' | 'communiti
         // Empty love list — never query with an empty authors array (that
         // would match everyone). Render the empty state instead.
         if (lovedAuthors.length === 0) {
-          return { items: [], oldestQueryTimestamp: now, rawCount: 0 };
+          return { items: [], oldestQueryTimestamp: now, rawCount: 0, relayReachable: true };
         }
 
         const lovedKinds = allKinds.filter((k) => !isRepostKind(k) && !isReactionKind(k));
         const fetchLimit = !feedSettings.followsFeedShowReplies ? PAGE_SIZE * OVER_FETCH_MULTIPLIER : PAGE_SIZE;
-        const filter: Record<string, unknown> = { kinds: lovedKinds, authors: lovedAuthors, limit: fetchLimit, ...tagFilters };
-        if (pageParam) {
-          filter.until = pageParam;
-        }
+        const filter = {
+          kinds: lovedKinds,
+          limit: fetchLimit,
+          ...tagFilters,
+          ...(pageParam ? { until: pageParam } : {}),
+        } as NostrFilter;
 
-        const rawEvents = await nostr.query(
-          [filter as { kinds: number[]; authors: string[]; limit: number; until?: number }],
-          { signal },
+        let partialRead = false;
+        const read = await readPage((readSignal) =>
+          queryByAuthors(nostr, filter, lovedAuthors, readSignal, {
+            onPartial: () => {
+              partialRead = true;
+            },
+          }),
         );
 
-        const validEvents = rawEvents.filter((ev) => ev.created_at <= now);
-        const domainFilteredEvents = await filterBlockedDomainAuthors(validEvents, nostr, queryClient, signal);
+        const rawEvents = read.data;
+        const validEvents = rawEvents
+          .filter((ev) => ev.created_at <= now)
+          .sort((a, b) => b.created_at - a.created_at)
+          .slice(0, fetchLimit);
+        const domainFilteredEvents = await filterBlockedDomainAuthors(validEvents, nostr, queryClient, followUpSignal());
         const oldestQueryTimestamp = getPaginationCursor(validEvents);
 
         // Unwrap reposts / reactions / zaps so the target event renders
         // with the wrapper as an overlay header.
-        const items = await buildFeedItems(domainFilteredEvents, nostr, signal);
+        const items = await buildFeedItems(domainFilteredEvents, nostr, followUpSignal());
 
         let dedupedItems = dedupeFeedItems(items);
 
@@ -504,7 +598,12 @@ export function useFeed(tab: 'all' | 'follows' | 'loved' | 'global' | 'communiti
         // Seed event cache so embedded note previews resolve instantly.
         cacheEvents(dedupedItems);
 
-        return { items: dedupedItems, oldestQueryTimestamp, rawCount: validEvents.length };
+        return {
+          items: dedupedItems,
+          oldestQueryTimestamp,
+          rawCount: validEvents.length,
+          relayReachable: read.relayReachable && !partialRead,
+        };
       } else if (tab === 'follows' && user && followList !== undefined) {
         // Follows feed — posts, reposts, and extra kinds from people you follow,
         // minus anyone you've also muted (mute wins, no wasted bandwidth).
@@ -512,25 +611,38 @@ export function useFeed(tab: 'all' | 'follows' | 'loved' | 'global' | 'communiti
         // If followList is empty (or fully muted), just query own posts
         const authors = filteredFollows.length > 0 ? [...filteredFollows, user.pubkey] : [user.pubkey];
         const fetchLimit = !feedSettings.followsFeedShowReplies ? PAGE_SIZE * OVER_FETCH_MULTIPLIER : PAGE_SIZE;
-        const filter: Record<string, unknown> = { kinds: allKinds, authors, limit: fetchLimit, ...tagFilters };
-        if (pageParam) {
-          filter.until = pageParam;
-        }
+        const filter = {
+          kinds: allKinds,
+          limit: fetchLimit,
+          ...tagFilters,
+          ...(pageParam ? { until: pageParam } : {}),
+        } as NostrFilter;
 
-        const rawEvents = await nostr.query(
-          [filter as { kinds: number[]; authors: string[]; limit: number; until?: number }],
-          { signal },
+        // Chunk authors: relays reject oversized author filters, which used
+        // to leave the Follows tab empty for large follow lists. readPage
+        // keeps the reachability/timeout handling around the batched read.
+        let partialRead = false;
+        const read = await readPage((readSignal) =>
+          queryByAuthors(nostr, filter, authors, readSignal, {
+            onPartial: () => {
+              partialRead = true;
+            },
+          }),
         );
 
-        // Track oldest timestamp from the raw query for pagination, ignoring
-        // outliers from out-of-sync relays to prevent cursor jumps.
-        const validEvents = rawEvents.filter((ev) => ev.created_at <= now);
-        const domainFilteredEvents = await filterBlockedDomainAuthors(validEvents, nostr, queryClient, signal);
+        // Sort before slicing so the pagination cursor is the oldest event on
+        // the returned page, not the oldest across every author batch.
+        const rawEvents = read.data;
+        const validEvents = rawEvents
+          .filter((ev) => ev.created_at <= now)
+          .sort((a, b) => b.created_at - a.created_at)
+          .slice(0, fetchLimit);
+        const domainFilteredEvents = await filterBlockedDomainAuthors(validEvents, nostr, queryClient, followUpSignal());
         const oldestQueryTimestamp = getPaginationCursor(validEvents);
 
         // Unwrap reposts / reactions / zaps so the target event renders
         // with the wrapper as an overlay header.
-        const items = await buildFeedItems(domainFilteredEvents, nostr, signal);
+        const items = await buildFeedItems(domainFilteredEvents, nostr, followUpSignal());
 
         let dedupedItems = dedupeFeedItems(items);
 
@@ -544,7 +656,12 @@ export function useFeed(tab: 'all' | 'follows' | 'loved' | 'global' | 'communiti
         // Seed event cache so embedded note previews resolve instantly.
         cacheEvents(dedupedItems);
 
-        return { items: dedupedItems, oldestQueryTimestamp, rawCount: validEvents.length };
+        return {
+          items: dedupedItems,
+          oldestQueryTimestamp,
+          rawCount: validEvents.length,
+          relayReachable: read.relayReachable && !partialRead,
+        };
       } else {
         // Global feed — all enabled kinds except reposts / reactions / zaps,
         // which are too noisy without an author filter and require an extra
@@ -564,13 +681,14 @@ export function useFeed(tab: 'all' | 'follows' | 'loved' | 'global' | 'communiti
           filter.until = pageParam;
         }
 
-        const rawEvents = await nostr.query(
+        const read = await readPage((readSignal) => nostr.query(
           [filter as { kinds: number[]; limit: number; until?: number }],
-          { signal },
-        );
+          { signal: readSignal },
+        ));
 
+        const rawEvents = read.data;
         const validEvents = rawEvents.filter((ev) => ev.created_at <= now);
-        const domainFilteredEvents = await filterBlockedDomainAuthors(validEvents, nostr, queryClient, signal);
+        const domainFilteredEvents = await filterBlockedDomainAuthors(validEvents, nostr, queryClient, followUpSignal());
         const oldestQueryTimestamp = getPaginationCursor(validEvents);
 
         // Drop Mastodon / ActivityPub bridged content from the global feed.
@@ -585,7 +703,7 @@ export function useFeed(tab: 'all' | 'follows' | 'loved' | 'global' | 'communiti
         // Seed event cache so embedded note previews resolve instantly.
         cacheEvents(items);
 
-        return { items, oldestQueryTimestamp, rawCount: validEvents.length };
+        return { items, oldestQueryTimestamp, rawCount: validEvents.length, relayReachable: read.relayReachable };
       }
     },
     getNextPageParam: (lastPage) => {

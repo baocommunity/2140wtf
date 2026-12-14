@@ -4,25 +4,43 @@ import { NRelay1, type NostrEvent, type NostrFilter } from "@nostrify/nostrify";
 
 import { isNostrId } from "@/lib/nostrId";
 import { isVerifiedEvent } from "@/lib/nostrEvents";
+import { sanitizeDisplayText } from "@/lib/displayText";
+import { disputeAuthorIsChallenger } from "@/baofund/lib/court/disputeAuthorship";
 import {
   BAO_COURT_DISPUTE_KIND,
-  BAO_COURT_SELECTION_KIND,
-  parseSelectionEvent,
-  validateSelectionEvent,
   type DisputeCase,
 } from "@bao/court";
 
-const RELAY = "wss://relay.bao.network";
+const RELAY = "wss://relay.bao.markets";
 const QUERY_LIMIT = 500;
 const QUERY_TIMEOUT_MS = 15_000;
 const LIVE_BATCH_MS = 1_000;
+/**
+ * Ingest bounds (security round 36). `limit` is a relay HINT, not a
+ * guarantee: a hostile relay can answer a 500-event query with 100k events,
+ * each carrying a multi-megabyte content/tag. Parsing runs `sanitizeDisplayText`
+ * over the outcome fields and keeps one object per dispute id, so without
+ * these caps the dashboard could be made to allocate/scan gigabytes on mount.
+ * Real dispute events are tiny.
+ */
+const MAX_EVENT_CONTENT_CHARS = 65_536;
+const MAX_EVENT_TAGS = 256;
+const MAX_EVENT_TAG_VALUE_CHARS = 8_192;
+/** Most disputes retained in the list (newest win). */
+export const MAX_DISPUTES = 500;
+/**
+ * Most relay events parsed per query response. Anything beyond this is not
+ * parsed at all (a hostile relay cannot make the client scan unbounded input);
+ * the trade-off is bounded suppression the relay could cause anyway by simply
+ * returning nothing.
+ */
+const MAX_SCANNED_EVENTS = 2_000;
 
-function sanitizeSingleLine(text: string, maxLength = 200): string {
-  return text
-    .replace(/[\r\n\t]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, maxLength);
+export function sanitizeSingleLine(text: string, maxLength = 200): string {
+  // Round 35: delegate to the shared display guard so bidi overrides and
+  // zero-width characters are stripped too — a hostile dispute event must not
+  // be able to reorder or disguise the outcome string in a status row.
+  return sanitizeDisplayText(text, { maxChars: maxLength });
 }
 
 export interface BaoCourtDispute extends DisputeCase {
@@ -32,14 +50,32 @@ export interface BaoCourtDispute extends DisputeCase {
   readonly status: 'open' | 'closed';
 }
 
-function parseBaoCourtDispute(event: NostrEvent): BaoCourtDispute | null {
+export function parseBaoCourtDispute(event: NostrEvent): BaoCourtDispute | null {
   if (event.kind !== BAO_COURT_DISPUTE_KIND) return null;
+  // Ingest size caps (round 36): reject, never truncate, so a hostile relay
+  // cannot park megabytes in the list or make two events collide on a
+  // truncated value. Checked BEFORE signature verification / JSON parsing.
+  if (typeof event.content === "string" && event.content.length > MAX_EVENT_CONTENT_CHARS) {
+    return null;
+  }
+  if (!Array.isArray(event.tags) || event.tags.length > MAX_EVENT_TAGS) return null;
+  for (const tag of event.tags) {
+    if (!Array.isArray(tag)) return null;
+    for (const value of tag) {
+      if (typeof value === "string" && value.length > MAX_EVENT_TAG_VALUE_CHARS) return null;
+    }
+  }
 
   try {
     if (!isVerifiedEvent(event)) return null;
   } catch {
     return null;
   }
+  // The escrow fold requires the author to be a party to the escrow. The
+  // public discovery list has no escrow record, but it must not present a
+  // third party's claim about someone else's escrow: require the signer to be
+  // the `challenger` the event names (the relationship the builder writes).
+  if (!disputeAuthorIsChallenger(event)) return null;
 
   const tags = event.tags ?? [];
   const getTag = (name: string): string | undefined =>
@@ -70,7 +106,7 @@ function parseBaoCourtDispute(event: NostrEvent): BaoCourtDispute | null {
   if (!proposedOutcome) return null;
   if (!isNostrId(event.pubkey)) return null;
 
-  const challengerPubkey = event.pubkey;
+  const challengerPubkey = event.pubkey.toLowerCase();
   const respondentPubkey =
     getTag("respondent") ??
     String(content.respondentPubkey ?? "");
@@ -84,9 +120,6 @@ function parseBaoCourtDispute(event: NostrEvent): BaoCourtDispute | null {
   const deadline =
     typeof rawDeadline === "string" ? Number.parseInt(rawDeadline, 10) : Number(rawDeadline ?? 0);
 
-  const status: BaoCourtDispute["status"] =
-    deadline > 0 && Math.floor(Date.now() / 1000) > deadline ? "closed" : "open";
-
   return {
     disputeId,
     marketId,
@@ -99,16 +132,17 @@ function parseBaoCourtDispute(event: NostrEvent): BaoCourtDispute | null {
     createdAt: event.created_at,
     deadline,
     rawEvent: event,
-    status,
+    // Derived at READ time, not parse time: the parsed object is cached for
+    // minutes, so a stored status would keep a past-deadline dispute "open"
+    // (green badge, "Review & vote") long after it closed.
+    get status(): BaoCourtDispute["status"] {
+      return deadline > 0 && Math.floor(Date.now() / 1000) > deadline ? "closed" : "open";
+    },
   };
 }
 
 function getDisputesQueryKey() {
   return ["bao-court-disputes"];
-}
-
-function getSelectionQueryKey(disputeId: string) {
-  return ["bao-court-selection", disputeId];
 }
 
 export function useBaoCourtDisputes() {
@@ -135,6 +169,7 @@ export function useBaoCourtDisputes() {
         const deduped: NostrEvent[] = [];
         const seenIds = new Set<string>();
         for (const event of events) {
+          if (deduped.length >= MAX_SCANNED_EVENTS) break;
           if (seenIds.has(event.id)) continue;
           seenIds.add(event.id);
           deduped.push(event);
@@ -150,7 +185,9 @@ export function useBaoCourtDisputes() {
           }
         }
 
-        return Array.from(seen.values()).sort((a, b) => b.createdAt - a.createdAt);
+        return Array.from(seen.values())
+          .sort((a, b) => b.createdAt - a.createdAt)
+          .slice(0, MAX_DISPUTES);
       } finally {
         clearTimeout(timeoutId);
         relay.close().catch(() => {});
@@ -205,7 +242,9 @@ export function useBaoCourtDisputes() {
         }
 
         if (!changed) return old;
-        return Array.from(byDispute.values()).sort((a, b) => b.createdAt - a.createdAt);
+        return Array.from(byDispute.values())
+          .sort((a, b) => b.createdAt - a.createdAt)
+          .slice(0, MAX_DISPUTES);
       });
     }
 
@@ -242,58 +281,3 @@ export function useBaoCourtDisputes() {
   return query;
 }
 
-/**
- * Query the kind 39002 selection event for a specific dispute.
- *
- * Selection events are trust-sensitive. Callers currently provide a list of
- * trusted coordinator pubkeys for filtering, but a coordinator-based design is
- * NOT the desired end state. The protocol target is a fully independent jury
- * where selection events are validated through roster signatures, not a
- * privileged publisher. Until that replaces the coordinator filter, callers
- * should treat the pubkey list as a temporary compatibility aid.
- */
-export function useBaoCourtSelection(
-  disputeId: string,
-  coordinatorPubkeys?: readonly string[],
-) {
-  return useQuery({
-    queryKey: getSelectionQueryKey(disputeId),
-    queryFn: async ({ signal }) => {
-      const relay = new NRelay1(RELAY);
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), QUERY_TIMEOUT_MS);
-
-      if (signal) {
-        signal.addEventListener("abort", () => controller.abort(), { once: true });
-      }
-
-      try {
-        const filter: NostrFilter = {
-          kinds: [BAO_COURT_SELECTION_KIND],
-          authors: coordinatorPubkeys && coordinatorPubkeys.length > 0
-            ? [...coordinatorPubkeys]
-            : undefined,
-          "#dispute": [disputeId],
-          limit: 20,
-        };
-        const events = await relay.query([filter], { signal: controller.signal });
-        for (const event of events) {
-          if (!isVerifiedEvent(event)) continue;
-          const validation = validateSelectionEvent(event, disputeId);
-          if (!validation.valid) continue;
-          const parsed = parseSelectionEvent(event);
-          if (parsed && parsed.disputeId === disputeId) {
-            return parsed;
-          }
-        }
-        return null;
-      } finally {
-        clearTimeout(timeoutId);
-        relay.close().catch(() => {});
-      }
-    },
-    staleTime: 2 * 60 * 1000,
-    gcTime: 5 * 60 * 1000,
-    enabled: disputeId.length > 0,
-  });
-}

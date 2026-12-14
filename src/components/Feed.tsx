@@ -8,6 +8,7 @@ import { LandingHero } from '@/components/LandingHero';
 import { NoteCard } from '@/components/NoteCard';
 import { PullToRefresh } from '@/components/PullToRefresh';
 import { FeedEmptyState } from '@/components/FeedEmptyState';
+import { FailedReadState } from '@/components/FailedReadState';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Heart, Loader2, MapPin, Play, Shield } from 'lucide-react';
@@ -16,6 +17,7 @@ import LoginDialog from '@/components/auth/LoginDialog';
 import { useOnboarding } from '@/hooks/useOnboarding';
 import { useAppContext } from '@/hooks/useAppContext';
 import { useFeed } from '@/hooks/useFeed';
+import { useInfiniteScroll } from '@/hooks/useInfiniteScroll';
 import { useFeedStream } from '@/hooks/useFeedStream';
 import { useFollowList } from '@/hooks/useFollowActions';
 import { useMutedAuthorFilter } from '@/hooks/useMutedAuthorFilter';
@@ -36,6 +38,7 @@ import { useCuratedAppFeed } from '@/hooks/useCuratedAppFeed';
 import { useInfiniteHotFeed } from '@/hooks/useTrending';
 import { useStickyFeedItems } from '@/hooks/useStickyFeedItems';
 import { getEnabledFeedKinds } from '@/lib/extraKinds';
+import { queryWithReachability, type RelayReadResult } from '@/lib/relayQuery';
 import { eventToMediaItem } from '@/lib/mediaUtils';
 import { tryNeventEncode } from '@/lib/safeNip19';
 import { SafeImage } from '@/components/SafeImage';
@@ -377,26 +380,19 @@ export function Feed({ kinds, tagFilters, header, hideCompose, emptyMessage, fee
     fetchNextPage,
     hasNextPage,
     isFetchingNextPage,
+    isFetchNextPageError,
   } = activeQuery;
 
-  // Auto-fetch page 2 as soon as page 1 arrives for smoother scrolling
-  useEffect(() => {
-    if (hasNextPage && !isFetchingNextPage && rawData?.pages?.length === 1) {
-      fetchNextPage();
-    }
-  }, [hasNextPage, isFetchingNextPage, rawData?.pages?.length, fetchNextPage]);
-
-  // Intersection observer for infinite scroll
-  const { ref: scrollRef, inView } = useInView({
-    threshold: 0,
-    rootMargin: '400px',
+  // Shared infinite-scroll wiring: auto-fetch page 2 once, observe the
+  // sentinel, and stop both paths after a failed page fetch.
+  const { scrollRef } = useInfiniteScroll({
+    hasNextPage,
+    isFetchingNextPage,
+    fetchNextPage,
+    pageCount: rawData?.pages?.length,
+    isFetchNextPageError,
+    isError,
   });
-
-  useEffect(() => {
-    if (inView && hasNextPage && !isFetchingNextPage) {
-      fetchNextPage();
-    }
-  }, [inView, hasNextPage, isFetchingNextPage, fetchNextPage]);
 
   // Flatten, deduplicate, and filter muted content.
   const derivedItems = useMemo(() => {
@@ -527,8 +523,17 @@ export function Feed({ kinds, tagFilters, header, hideCompose, emptyMessage, fee
   // rank threshold — and unknown authors, who count as rank 0 — are removed.
   // Ranks come from NIP-85 assertions; while they load, the list stays
   // unfiltered so the feed never flashes empty.
+  //
+  // The Follows and Loved tabs are exempt: their authors are the people the
+  // viewer explicitly chose, so a missing rank must never hide them (and
+  // filtering a list of follows by "do I trust my follows" is circular).
   const wotFilter = useWotFilterSetting();
-  const wotActive = !!user && !kinds && wotFilter.enabled;
+  const wotActive =
+    !!user &&
+    !kinds &&
+    wotFilter.enabled &&
+    activeTab !== 'follows' &&
+    activeTab !== 'loved';
   const wotAuthors = useMemo(
     () => (wotActive ? visibleItems.map((item) => item.event.pubkey) : []),
     [wotActive, visibleItems],
@@ -541,21 +546,66 @@ export function Feed({ kinds, tagFilters, header, hideCompose, emptyMessage, fee
     scoredCount: wotScored,
     totalCount: wotTotal,
   } = useWotRanks(wotAuthors, wotActive);
+  // People you follow — and you — always pass: their rank may simply be
+  // missing, and the settings copy promises follows are never filtered.
+  const wotExempt = useMemo(
+    () => new Set([...(user ? [user.pubkey] : []), ...(followData?.pubkeys ?? [])]),
+    [followData?.pubkeys, user],
+  );
   const wotFilteredItems = useMemo(() => {
     if (!wotActive || wotFilter.threshold <= 0 || !wotRanks) return visibleItems;
+    // An empty score set means the assertions relays gave us nothing: fail
+    // open rather than hiding the whole feed.
+    if (wotRanks.size === 0) return visibleItems;
     return visibleItems.filter(
-      (item) => (wotRanks.get(item.event.pubkey) ?? 0) >= wotFilter.threshold,
+      (item) =>
+        wotExempt.has(item.event.pubkey) ||
+        (wotRanks.get(item.event.pubkey) ?? 0) >= wotFilter.threshold,
     );
-  }, [wotActive, wotFilter.threshold, wotRanks, visibleItems]);
+  }, [wotActive, wotExempt, wotFilter.threshold, wotRanks, visibleItems]);
   const wotHiddenCount = visibleItems.length - wotFilteredItems.length;
+
+  // A page reports `relayReachable: false` when its read hit the deadline
+  // before any relay answered. If every loaded page of the active feed is
+  // unreachable, an empty list is a connection failure — "No posts found"
+  // would be a claim we cannot support. One reachable page, or any partial /
+  // seeded item, keeps the genuine empty state (partial data is preserved by
+  // the item-list branch above).
+  const relayUnreachable = useMemo(() => {
+    if (useAppQuery) return false;
+    const pages = rawData?.pages as { relayReachable?: boolean }[] | undefined;
+    if (!pages || pages.length === 0) return false;
+    return pages.every((page) => page.relayReachable === false);
+  }, [rawData?.pages, useAppQuery]);
 
   // Distinguish the empty-state cases so the message + CTAs match the cause:
   //   - Follows tab with zero follows → "follow some people" (no retry).
+  //   - Unreachable relays → "couldn't reach any relay" + retry (never a false
+  //     "nothing here" claim).
   //   - Otherwise (follows-but-empty, global miss, or query error) → "couldn't
   //     find posts" with a Try again button, plus an offline hint when the
   //     device reports it's offline.
   const followsEmpty = activeTab === 'follows' && followData?.pubkeys.length === 0;
   const emptyProps = (() => {
+    const isFollows = activeTab === 'follows';
+    const isLoved = activeTab === 'loved';
+
+    // A read that never reached a relay must not read as an empty feed, and it
+    // outranks caller-provided "No X yet" copy for the same reason.
+    if (relayUnreachable) {
+      return {
+        message: isFollows
+          ? "Couldn't reach any relay, so posts from people you follow didn't load. This may not mean there are none."
+          : isLoved
+            ? "Couldn't reach any relay, so posts from the people you love didn't load. This may not mean there are none."
+            : "Couldn't reach any relay, so the feed didn't load. This may not mean there are no posts.",
+        onRetry: handleRefresh,
+        isRetrying: isFetching,
+        isOffline: !isOnline,
+        onSwitchToGlobal: isFollows ? () => handleSetActiveTab('all') : undefined,
+      };
+    }
+
     // Caller-provided message (kind-specific pages) wins; keep it verbatim but
     // still offer a retry so a transient miss is recoverable.
     if (emptyMessage) {
@@ -575,8 +625,6 @@ export function Feed({ kinds, tagFilters, header, hideCompose, emptyMessage, fee
       };
     }
 
-    const isFollows = activeTab === 'follows';
-    const isLoved = activeTab === 'loved';
     const baseMessage = !isOnline
       ? isFollows
         ? "We couldn't load posts from people you follow."
@@ -717,7 +765,7 @@ export function Feed({ kinds, tagFilters, header, hideCompose, emptyMessage, fee
 
       {/* Feed content — saved feed tab gets its own stream */}
       {user && <div style={{ height: ARC_OVERHANG_PX }} />}
-      {wotActive && (
+      {wotActive && wotAuthors.length > 0 && (
         <WotFilterBar
           threshold={wotFilter.threshold}
           onThresholdChange={wotFilter.setThreshold}
@@ -849,7 +897,7 @@ export function Feed({ kinds, tagFilters, header, hideCompose, emptyMessage, fee
 }
 
 /** Renders a saved search feed using useTabFeed (TanStack Query cached, infinite scroll). */
-function SavedFeedContent({ feed }: { feed: SavedFeed }) {
+export function SavedFeedContent({ feed }: { feed: SavedFeed }) {
   const { ref: scrollRef, inView } = useInView({ threshold: 0, rootMargin: '400px' });
   const { user } = useCurrentUser();
   const { muteItems } = useMuteList();
@@ -878,6 +926,8 @@ function SavedFeedContent({ feed }: { feed: SavedFeed }) {
   const {
     data: rawData,
     isLoading: isFeedLoading,
+    isError: feedError,
+    refetch: refetchTabFeed,
     fetchNextPage,
     hasNextPage,
     isFetchingNextPage,
@@ -921,6 +971,16 @@ function SavedFeedContent({ feed }: { feed: SavedFeed }) {
   // (or account) changes — this component is reused across saved feed tabs.
   const feedItems = useStickyFeedItems(derivedItems, `${user?.pubkey ?? ''}:${feed.id}`);
 
+  // A page reports `relayReachable: false` when its read hit the deadline
+  // before any relay answered. With zero items and no reachable page, an empty
+  // list is a connection failure — "No posts found" would be a claim we cannot
+  // support. One reachable page keeps the genuine empty state.
+  const relayUnreachable = useMemo(() => {
+    const pages = rawData?.pages;
+    if (!pages || pages.length === 0) return false;
+    return pages.every((page) => page.relayReachable === false);
+  }, [rawData?.pages]);
+
   if (isLoading && feedItems.length === 0) {
     return (
       <div className="divide-y divide-border">
@@ -932,6 +992,26 @@ function SavedFeedContent({ feed }: { feed: SavedFeed }) {
   }
 
   if (feedItems.length === 0) {
+    if (feedError) {
+      return (
+        <PullToRefresh onRefresh={handleRefresh}>
+          <FailedReadState
+            message={`Couldn't load posts for "${feed.label}".`}
+            onRetry={() => { void refetchTabFeed(); }}
+          />
+        </PullToRefresh>
+      );
+    }
+    if (relayUnreachable) {
+      return (
+        <PullToRefresh onRefresh={handleRefresh}>
+          <FailedReadState
+            message={`Couldn't reach any relay, so posts for "${feed.label}" didn't load. This may not mean there are none.`}
+            onRetry={() => { void refetchTabFeed(); }}
+          />
+        </PullToRefresh>
+      );
+    }
     return (
       <PullToRefresh onRefresh={handleRefresh}>
         <FeedEmptyState message={`No posts found for "${feed.label}". Try adjusting your relay connections or check back later.`} />
@@ -968,27 +1048,38 @@ function SavedFeedContent({ feed }: { feed: SavedFeed }) {
   );
 }
 
-/** Renders a feed of posts tagged with a specific hashtag. */
-function HashtagFeedContent({ tag }: { tag: string }) {
+/** Deadline for a hashtag/geotag tab read; the pool resolves partial/empty on timeout. */
+const TAG_FEED_TIMEOUT_MS = 4000;
+
+/** Renders a feed of posts tagged with a specific hashtag. Exported for tests. */
+export function HashtagFeedContent({ tag }: { tag: string }) {
   const { nostr } = useNostr();
   const { muteItems } = useMuteList();
   const { feedSettings } = useFeedSettings();
+  const isOnline = useIsOnline();
   const kinds = getEnabledFeedKinds(feedSettings).filter((k) => !isRepostKind(k));
   const kindsKey = [...kinds].sort().join(',');
 
   const queryKey = useMemo(() => ['hashtag-feed', tag, kindsKey], [tag, kindsKey]);
   const handleRefresh = usePageRefresh(queryKey);
 
-  const { data: events, isLoading } = useQuery<NostrEvent[]>({
+  const { data: read, isLoading, isError, isFetching, refetch } = useQuery<RelayReadResult<NostrEvent>>({
     queryKey,
     queryFn: async ({ signal }) => {
       const appRelays = nostr.group(APP_SEARCH_RELAYS);
-      return appRelays.query(
-        [{ kinds, '#t': [tag.toLowerCase()], limit: 40 }],
-        { signal: AbortSignal.any([signal, AbortSignal.timeout(4000)]) },
+      return queryWithReachability(
+        (readSignal) =>
+          appRelays.query(
+            [{ kinds, '#t': [tag.toLowerCase()], limit: 40 }],
+            { signal: readSignal },
+          ),
+        signal,
+        TAG_FEED_TIMEOUT_MS,
       );
     },
   });
+  const events = read?.data;
+  const relayUnreachable = read?.relayReachable === false;
 
   const derivedEvents = useMemo((): NostrEvent[] => {
     if (!events) return [];
@@ -1007,6 +1098,36 @@ function HashtagFeedContent({ tag }: { tag: string }) {
           <NoteCardSkeleton key={i} />
         ))}
       </div>
+    );
+  }
+
+  if (isError && filteredEvents.length === 0) {
+    return (
+      <PullToRefresh onRefresh={handleRefresh}>
+        <FeedEmptyState
+          message={
+            isOnline
+              ? `Something went wrong loading posts with #${tag}.`
+              : `We couldn't load posts with #${tag}.`
+          }
+          onRetry={() => refetch()}
+          isRetrying={isFetching}
+          isOffline={!isOnline}
+        />
+      </PullToRefresh>
+    );
+  }
+
+  if (relayUnreachable && filteredEvents.length === 0) {
+    return (
+      <PullToRefresh onRefresh={handleRefresh}>
+        <FeedEmptyState
+          message="Couldn't reach any relay, so posts didn't load."
+          onRetry={() => refetch()}
+          isRetrying={isFetching}
+          isOffline={!isOnline}
+        />
+      </PullToRefresh>
     );
   }
 
@@ -1029,28 +1150,37 @@ function HashtagFeedContent({ tag }: { tag: string }) {
   );
 }
 
-/** Renders a feed of posts tagged with a specific geohash. */
-function GeotagFeedContent({ tag }: { tag: string }) {
+/** Renders a feed of posts tagged with a specific geohash. Exported for tests. */
+export function GeotagFeedContent({ tag }: { tag: string }) {
   const { nostr } = useNostr();
   const { muteItems } = useMuteList();
   const { feedSettings } = useFeedSettings();
+  const isOnline = useIsOnline();
   const kinds = getEnabledFeedKinds(feedSettings).filter((k) => !isRepostKind(k));
   const kindsKey = [...kinds].sort().join(',');
 
   const queryKey = useMemo(() => ['geotag-feed', tag, kindsKey], [tag, kindsKey]);
   const handleRefresh = usePageRefresh(queryKey);
 
-  const { data: events, isLoading } = useQuery<NostrEvent[]>({
+  const { data: read, isLoading, isError, isFetching, refetch } = useQuery<RelayReadResult<NostrEvent>>({
     queryKey,
     queryFn: async ({ signal }) => {
       const appRelays = nostr.group(APP_SEARCH_RELAYS);
       const filter = { kinds, limit: 40 } as Record<string, unknown>;
       filter['#g'] = [tag];
-      return appRelays.query([filter as Parameters<typeof appRelays.query>[0][number]], {
-        signal: AbortSignal.any([signal, AbortSignal.timeout(4000)]),
-      });
+      return queryWithReachability(
+        (readSignal) =>
+          appRelays.query(
+            [filter as Parameters<typeof appRelays.query>[0][number]],
+            { signal: readSignal },
+          ),
+        signal,
+        TAG_FEED_TIMEOUT_MS,
+      );
     },
   });
+  const events = read?.data;
+  const relayUnreachable = read?.relayReachable === false;
 
   const derivedEvents = useMemo((): NostrEvent[] => {
     if (!events) return [];
@@ -1069,6 +1199,36 @@ function GeotagFeedContent({ tag }: { tag: string }) {
           <NoteCardSkeleton key={i} />
         ))}
       </div>
+    );
+  }
+
+  if (isError && filteredEvents.length === 0) {
+    return (
+      <PullToRefresh onRefresh={handleRefresh}>
+        <FeedEmptyState
+          message={
+            isOnline
+              ? `Something went wrong loading posts near ${tag}.`
+              : `We couldn't load posts near ${tag}.`
+          }
+          onRetry={() => refetch()}
+          isRetrying={isFetching}
+          isOffline={!isOnline}
+        />
+      </PullToRefresh>
+    );
+  }
+
+  if (relayUnreachable && filteredEvents.length === 0) {
+    return (
+      <PullToRefresh onRefresh={handleRefresh}>
+        <FeedEmptyState
+          message="Couldn't reach any relay, so posts didn't load."
+          onRetry={() => refetch()}
+          isRetrying={isFetching}
+          isOffline={!isOnline}
+        />
+      </PullToRefresh>
     );
   }
 
@@ -1105,7 +1265,7 @@ function GuestMediaRail() {
     const seen = new Set<string>();
     const out: { event: NostrEvent; url: string; isVideo: boolean }[] = [];
     for (const page of data.pages) {
-      for (const event of page) {
+      for (const event of page.events) {
         if (seen.has(event.id)) continue;
         seen.add(event.id);
         const media = eventToMediaItem(event);

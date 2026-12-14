@@ -68,6 +68,7 @@ const LegalPage = lazy(() => import("./pages/LegalPage").then(m => ({ default: m
 const MagicSettingsPage = lazy(() => import("./pages/MagicSettingsPage").then(m => ({ default: m.MagicSettingsPage })));
 const MusicPage = lazy(() => import("./pages/MusicPage").then(m => ({ default: m.MusicPage })));
 const NetworkSettingsPage = lazy(() => import("./pages/NetworkSettingsPage").then(m => ({ default: m.NetworkSettingsPage })));
+const MeshNetworksPage = lazy(() => import("./pages/MeshNetworksPage").then(m => ({ default: m.MeshNetworksPage })));
 const NIP19Page = lazy(() => import("./pages/NIP19Page").then(m => ({ default: m.NIP19Page })));
 const NotificationSettings = lazy(() => import("./pages/NotificationSettings").then(m => ({ default: m.NotificationSettings })));
 const NotificationsPage = lazy(() => import("./pages/NotificationsPage").then(m => ({ default: m.NotificationsPage })));
@@ -103,7 +104,6 @@ const BaoFundPage = lazy(() => import("./pages/BaoFundPage").then(m => ({ defaul
 const BaoCourtPage = lazy(() => import("./pages/BaoCourtPage").then(m => ({ default: m.BaoCourtPage })));
 const LightningObservatoryPage = lazy(() => import("./pages/LightningObservatoryPage").then(m => ({ default: m.LightningObservatoryPage })));
 const LightningObservatoryFullPage = lazy(() => import("./pages/LightningObservatoryFullPage").then(m => ({ default: m.LightningObservatoryFullPage })));
-const FalLivePage = lazy(() => import("./pages/FalLivePage").then(m => ({ default: m.FalLivePage })));
 const CourtPage = lazy(() => import("./pages/CourtPage").then(m => ({ default: m.CourtPage })));
 const WikipediaPage = lazy(() => import("./pages/WikipediaPage").then(m => ({ default: m.WikipediaPage })));
 const FollowPage = lazy(() => import("./pages/FollowPage").then(m => ({ default: m.FollowPage })));
@@ -282,6 +282,7 @@ export function AppRouter() {
               />
               <Route path="/settings/magic" element={<MagicSettingsPage />} />
               <Route path="/settings/network" element={<NetworkSettingsPage />} />
+              <Route path="/settings/mesh" element={<MeshNetworksPage />} />
               <Route path="/lists" element={<UserListsPage />} />
               <Route path="/events" element={<EventsFeedPage />} />
               <Route path="/media" element={<Navigate to="/videos" replace />} />
@@ -350,10 +351,6 @@ export function AppRouter() {
               <Route path="/btcmap" element={<BtcMapPage />} />
               <Route path="/lightning-observatory" element={<LightningObservatoryPage />} />
               <Route path="/lightning-observatory/full" element={<LightningObservatoryFullPage />} />
-              <Route path="/fal-live" element={<FalLivePage />} />
-              {/* A join path is a chat surface that adopts the invite in its
-                  fragment (see ChatPanel); the frame opens the room it names. */}
-              <Route path="/fal-live/join" element={<FalLivePage />} />
               <Route path="/roadstr" element={<RoadstrPage />} />
               <Route path="/market" element={<MarketPage />} />
               <Route path="/market/auction/:sellerPubkey/:dTag" element={<AuctionDetailPage />} />

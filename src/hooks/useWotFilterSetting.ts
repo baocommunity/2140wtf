@@ -10,6 +10,7 @@ export const DEFAULT_WOT_THRESHOLD = 40;
 const DEFAULT_WOT_FILTER: WotFilterSetting = {
   enabled: true,
   threshold: DEFAULT_WOT_THRESHOLD,
+  replies: true,
 };
 const SYNC_DEBOUNCE_MS = 600;
 
@@ -17,6 +18,12 @@ interface WotFilterSetting {
   enabled: boolean;
   /** Minimum global rank (0..100) an author needs to stay in the feed. */
   threshold: number;
+  /**
+   * Apply the same filter to replies and notifications: authors outside the
+   * network start collapsed (never removed). Defaults on, including for
+   * settings saved before this option existed.
+   */
+  replies: boolean;
 }
 
 function clampThreshold(value: unknown): number {
@@ -34,6 +41,8 @@ function parseSetting(raw: string | null): WotFilterSetting | null {
     return {
       enabled: value.enabled === true,
       threshold: clampThreshold(value.threshold),
+      // Older saved settings have no `replies`: default them on.
+      replies: value.replies !== false,
     };
   } catch {
     return null;
@@ -69,13 +78,22 @@ function writeLocalSetting(storageKey: string, setting: WotFilterSetting): void 
   }
 }
 
+export interface WotFilterSettings {
+  enabled: boolean;
+  threshold: number;
+  replies: boolean;
+  setEnabled: (enabled: boolean) => void;
+  setThreshold: (threshold: number) => void;
+  setReplies: (replies: boolean) => void;
+}
+
 /**
  * Account-scoped WoT feed-filter preference. It applies immediately from the
  * local cache, then hydrates from the user's NIP-44-encrypted NIP-78 settings
  * event. Changes are cached locally and debounced to Nostr so sliders do not
  * publish an event for every pixel of movement.
  */
-export function useWotFilterSetting() {
+export function useWotFilterSetting(): WotFilterSettings {
   const { config } = useAppContext();
   const { user } = useCurrentUser();
   const { settings, updateSettings, hasNip44Support } = useEncryptedSettings();
@@ -91,13 +109,31 @@ export function useWotFilterSetting() {
   const syncTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const updateSettingsRef = useRef(updateSettings);
   updateSettingsRef.current = updateSettings;
+  // Once the user edits, a late encrypted-settings response must not clobber
+  // their change (the classic "my toggle reverted on load" race).
+  const dirtyRef = useRef(false);
+
+  useEffect(() => {
+    dirtyRef.current = false;
+    // A debounce queued for the previous account must not write that account's
+    // filter into the newly signed-in account's encrypted settings.
+    if (syncTimer.current) {
+      clearTimeout(syncTimer.current);
+      syncTimer.current = null;
+    }
+  }, [storageKey]);
 
   // Account switches load an account-scoped local value immediately. When the
   // encrypted relay document arrives, it becomes authoritative for that user.
   useEffect(() => {
+    if (dirtyRef.current) return;
     const remote = settings?.wotFilter;
     const next = remote
-      ? { enabled: remote.enabled, threshold: clampThreshold(remote.threshold) }
+      ? {
+          enabled: remote.enabled,
+          threshold: clampThreshold(remote.threshold),
+          replies: remote.replies !== false,
+        }
       : readLocalSetting(storageKey, user ? legacyStorageKey : undefined);
     settingRef.current = next;
     setSetting(next);
@@ -110,6 +146,7 @@ export function useWotFilterSetting() {
 
   const update = useCallback(
     (patch: Partial<WotFilterSetting>) => {
+      dirtyRef.current = true;
       const next = { ...settingRef.current, ...patch };
       settingRef.current = next;
       setSetting(next);
@@ -130,7 +167,9 @@ export function useWotFilterSetting() {
   return {
     enabled: setting.enabled,
     threshold: setting.threshold,
+    replies: setting.replies,
     setEnabled: (enabled: boolean) => update({ enabled }),
     setThreshold: (threshold: number) => update({ threshold: clampThreshold(threshold) }),
+    setReplies: (replies: boolean) => update({ replies }),
   };
 }

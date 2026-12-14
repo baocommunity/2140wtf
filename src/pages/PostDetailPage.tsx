@@ -79,6 +79,10 @@ import { ReplyComposeModal } from "@/components/ReplyComposeModal";
 import { RepostMenu } from "@/components/RepostMenu";
 import { ThemeContent } from "@/components/ThemeContent";
 import { ThreadedReplyList, FlatThreadedReplyList, type ReplyNode } from "@/components/ThreadedReplyList";
+import { WotCollapsedReplies } from "@/components/WotCollapsedReplies";
+import { useWotReplyTrust } from "@/hooks/useWotReplyTrust";
+import { partitionFlatByTrust } from "@/lib/wotReplies";
+import { buildReplyTree, pruneReplyTreeByTrust } from "@/lib/replyTree";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { getAvatarShape } from "@/lib/avatarShape";
 import { Button } from "@/components/ui/button";
@@ -164,6 +168,7 @@ function shellTitleForKind(kind?: number): string {
 }
 
 import { CommentContext } from "@/components/CommentContext";
+import { CommentsReadError } from "@/components/CommentsReadError";
 import { CommunityContent } from "@/components/CommunityContent";
 import { ContentWarningGuard } from "@/components/ContentWarningGuard";
 import { BrokenEventFallback } from "@/components/BrokenEventFallback";
@@ -189,7 +194,7 @@ import { useShareOrigin } from "@/hooks/useShareOrigin";
 import { toast } from "@/hooks/useToast";
 import { useEventStats } from "@/hooks/useTrending";
 import { useFormatMoney } from "@/hooks/useFormatMoney";
-import type { Nip85EventStats } from "@/hooks/useNip85Stats";
+import { nip85EventStatsKey, type Nip85EventStats } from "@/hooks/useNip85Stats";
 import { extractISBNFromEvent } from "@/lib/bookstr";
 import { isBadgeSetEvent, isProfileBadgesEvent } from "@/lib/badgeUtils";
 import { isCustomEmoji, type ResolvedEmoji } from "@/lib/customEmoji";
@@ -306,7 +311,7 @@ export function PostDetailPage({
     );
   }
 
-  if (isError || !resolvedEvent) {
+  if (!resolvedEvent) {
     return (
       <PostDetailShell>
         <EventNotFound
@@ -314,6 +319,7 @@ export function PostDetailPage({
           onEventFound={setRetryEvent}
           onRetry={() => refetch()}
           isRetrying={isFetching}
+          readFailed={isError}
         />
       </PostDetailShell>
     );
@@ -414,7 +420,7 @@ export function AddrPostDetailPage({ addr, relays }: AddrPostDetailPageProps) {
     );
   }
 
-  if (isError || !resolvedEvent) {
+  if (!resolvedEvent) {
     return (
       <PostDetailShell title={loadingTitle}>
         <EventNotFound
@@ -422,6 +428,7 @@ export function AddrPostDetailPage({ addr, relays }: AddrPostDetailPageProps) {
           onEventFound={setRetryEvent}
           onRetry={() => refetch()}
           isRetrying={isFetching}
+          readFailed={isError}
         />
       </PostDetailShell>
     );
@@ -528,7 +535,13 @@ export function AddrPostDetailPage({ addr, relays }: AddrPostDetailPageProps) {
  */
 function ProfileBadgesDetailView({ event }: { event: NostrEvent }) {
   const { muteItems } = useMuteList();
-  const { data: commentsData, isLoading: commentsLoading } = useComments(event, 500);
+  const {
+    data: commentsData,
+    isLoading: commentsLoading,
+    isError: commentsError,
+    relayReachable: commentsRelayReachable,
+    refetch: refetchComments,
+  } = useComments(event, 500);
 
   const orderedReplies = useMemo(() => {
     const topLevel = commentsData?.topLevelComments ?? [];
@@ -546,6 +559,24 @@ function ProfileBadgesDetailView({ event }: { event: NostrEvent }) {
       });
   }, [commentsData, muteItems]);
 
+  // Replies from authors outside the viewer's Web of Trust collapse behind a
+  // single row. The verified account's own replies are always exempt.
+  const wotExempt = useMemo(() => [event.pubkey], [event.pubkey]);
+  const wotTrust = useWotReplyTrust(
+    orderedReplies.map((r) => r.reply.pubkey),
+    { exempt: wotExempt },
+  );
+  const wotReplies = useMemo(
+    () => partitionFlatByTrust(orderedReplies, (r) => r.reply.pubkey, wotTrust.isTrusted),
+    [orderedReplies, wotTrust.isTrusted],
+  );
+  const [showWotReplies, setShowWotReplies] = useState(false);
+
+  // A new post starts collapsed again.
+  useEffect(() => {
+    setShowWotReplies(false);
+  }, [event.id]);
+
   return (
     <div>
       <NoteCard event={event} />
@@ -557,7 +588,23 @@ function ProfileBadgesDetailView({ event }: { event: NostrEvent }) {
             ))}
           </div>
         ) : orderedReplies.length > 0 ? (
-          <FlatThreadedReplyList replies={orderedReplies} />
+          <>
+            {wotReplies.visible.length > 0 && (
+              <FlatThreadedReplyList replies={wotReplies.visible} />
+            )}
+            {wotReplies.hidden.length > 0 && (
+              showWotReplies ? (
+                <FlatThreadedReplyList replies={wotReplies.hidden} />
+              ) : (
+                <WotCollapsedReplies
+                  count={wotReplies.hidden.length}
+                  onShow={() => setShowWotReplies(true)}
+                />
+              )
+            )}
+          </>
+        ) : commentsError || commentsRelayReachable === false ? (
+          <CommentsReadError noun="replies" onRetry={() => void refetchComments()} />
         ) : (
           <div className="py-12 text-center text-muted-foreground text-sm">
             No replies yet. Be the first to reply!
@@ -688,11 +735,18 @@ function EventNotFound({
   onEventFound,
   onRetry,
   isRetrying: isRetryingProp = false,
+  readFailed = false,
 }: {
   context: EventNotFoundContext;
   onEventFound: (event: NostrEvent) => void;
   onRetry?: () => void;
   isRetrying?: boolean;
+  /**
+   * True when the read itself failed (relays unreachable / timed out) rather
+   * than every relay answering without the event. The copy must not claim the
+   * event does not exist in that case.
+   */
+  readFailed?: boolean;
 }) {
   const { nostr } = useNostr();
   const [relayUrl, setRelayUrl] = useState("");
@@ -759,11 +813,15 @@ function EventNotFound({
           <div className="inline-flex items-center justify-center size-14 rounded-full bg-muted/60 mb-2">
             <AlertCircle className="size-7 text-muted-foreground" />
           </div>
-          <h2 className="text-xl font-bold">Event not found</h2>
+          <h2 className="text-xl font-bold">
+            {readFailed ? "Couldn't load this event" : "Event not found"}
+          </h2>
           <p className="text-sm text-muted-foreground leading-relaxed">
-            {authorPubkey
-              ? "This event couldn't be loaded from your connected relays or the author's outbox relays. It may exist on a relay neither of you are connected to."
-              : "This event couldn't be loaded from your connected relays. It may exist on a relay you're not connected to."}
+            {readFailed
+              ? "We couldn't reach the relays, so we don't know yet whether this event exists. Try again in a moment."
+              : authorPubkey
+                ? "This event couldn't be loaded from your connected relays or the author's outbox relays. It may exist on a relay neither of you are connected to."
+                : "This event couldn't be loaded from your connected relays. It may exist on a relay you're not connected to."}
           </p>
         </div>
 
@@ -1255,21 +1313,47 @@ function PostDetailContent({ event }: { event: NostrEvent }) {
     };
   }, [event, isKind1, isComment]);
 
-  const { data: rawReplies, isLoading: kind1RepliesLoading } = useReplies(
-    isKind1 ? event.id : undefined,
-  );
-  const { data: commentsData, isLoading: commentsLoading } = useComments(
-    commentRoot,
-    500,
-  );
+  const {
+    data: rawReplies,
+    isLoading: kind1RepliesLoading,
+    isError: kind1RepliesError,
+    relayReachable: kind1RepliesRelayReachable,
+    refetch: refetchKind1Replies,
+  } = useReplies(isKind1 ? event.id : undefined);
+  const [commentLimit, setCommentLimit] = useState(500);
+  const {
+    data: commentsData,
+    isLoading: commentsLoading,
+    isError: commentsError,
+    relayReachable: commentsRelayReachable,
+    refetch: refetchComments,
+  } = useComments(commentRoot, commentLimit);
 
   const repliesLoading = isKind1 ? kind1RepliesLoading : commentsLoading;
+  const repliesError = isKind1 ? kind1RepliesError : commentsError;
+  const repliesRelayReachable = isKind1 ? kind1RepliesRelayReachable : commentsRelayReachable;
+  const refetchReplies = isKind1 ? refetchKind1Replies : refetchComments;
 
   const replies = useMemo(() => {
     const source = isKind1 ? rawReplies : commentsData?.allComments;
     if (!source || muteItems.length === 0) return source;
     return source.filter((r) => !isEventMuted(r, muteItems));
   }, [isKind1, rawReplies, commentsData?.allComments, muteItems]);
+
+  // Web-of-Trust reply filter: the same switch and threshold as the feed.
+  // The thread root's author always stays visible.
+  const wotExempt = useMemo(() => [event.pubkey], [event.pubkey]);
+  const wotTrust = useWotReplyTrust(
+    (replies ?? []).map((r) => r.pubkey),
+    { exempt: wotExempt },
+  );
+  const [showWotReplies, setShowWotReplies] = useState(false);
+
+  // A new thread starts collapsed again and back at the first comment page.
+  useEffect(() => {
+    setShowWotReplies(false);
+    setCommentLimit(500);
+  }, [event.id]);
 
   // Build a full reply tree for recursive threaded rendering.
   const replyTree = useMemo((): ReplyNode[] => {
@@ -1292,47 +1376,18 @@ function PostDetailContent({ event }: { event: NostrEvent }) {
         }
       }
 
-      const buildNode = (ev: NostrEvent): ReplyNode => {
-        const allChildren = childrenMap.get(ev.id) ?? [];
-        if (allChildren.length <= 1) {
-          return {
-            event: ev,
-            children: allChildren.map((c) => buildNode(c)),
-          };
-        }
-        const [first, ...rest] = allChildren;
-        return {
-          event: ev,
-          children: [buildNode(first)],
-          hiddenChildren: rest.map((c) => buildNode(c)),
-        };
-      };
-      return directReplies.map((r) => buildNode(r));
+      return buildReplyTree(directReplies, (id) => childrenMap.get(id) ?? []);
     }
 
     // Kind 1111 or non-kind-1 root: use NIP-22 comment structure
-    const buildNode = (ev: NostrEvent): ReplyNode => {
-      const allChildren = commentsData?.getDirectReplies(ev.id) ?? [];
-      if (allChildren.length <= 1) {
-        return {
-          event: ev,
-          children: allChildren.map((c) => buildNode(c)),
-        };
-      }
-      const [first, ...rest] = allChildren;
-      return {
-        event: ev,
-        children: [buildNode(first)],
-        hiddenChildren: rest.map((c) => buildNode(c)),
-      };
-    };
+    const getCommentChildren = (id: string) => commentsData?.getDirectReplies(id) ?? [];
 
     if (isComment) {
       const directReplies = commentsData?.getDirectReplies(event.id) ?? [];
       const filtered = muteItems.length > 0
         ? directReplies.filter((r) => !isEventMuted(r, muteItems))
         : directReplies;
-      return filtered.map((r) => buildNode(r));
+      return buildReplyTree(filtered, getCommentChildren);
     }
 
     // Non-kind-1 root
@@ -1340,8 +1395,18 @@ function PostDetailContent({ event }: { event: NostrEvent }) {
     const filtered = muteItems.length > 0
       ? topLevel.filter((r) => !isEventMuted(r, muteItems))
       : topLevel;
-    return [...filtered].sort((a, b) => a.created_at - b.created_at).map((r) => buildNode(r));
+    return buildReplyTree(
+      [...filtered].sort((a, b) => a.created_at - b.created_at),
+      getCommentChildren,
+    );
   }, [isKind1, isComment, replies, event.id, commentsData, muteItems]);
+
+  // Collapse untrusted reply branches at every depth. A trusted answer keeps
+  // its own node, but spam replying underneath it is still removed.
+  const wotReplyPartition = useMemo(
+    () => pruneReplyTreeByTrust(replyTree, wotTrust.isTrusted),
+    [replyTree, wotTrust.isTrusted],
+  );
 
   // Seed the NIP-85 stats cache with client-side reply counts for each comment
   // in the thread. NIP-85 may not have stats for kind 1111 events, so this
@@ -1365,9 +1430,9 @@ function PostDetailContent({ event }: { event: NostrEvent }) {
 
     // Seed events whose NIP-85 stats cache is empty or shows 0 comments
     for (const [eventId, count] of replyCounts) {
-      const existing = queryClient.getQueryData<Nip85EventStats | null>(['nip85-event-stats', eventId, statsPubkey]);
+      const existing = queryClient.getQueryData<Nip85EventStats | null>(nip85EventStatsKey(eventId, statsPubkey));
       if (!existing || existing.commentCount === 0) {
-        queryClient.setQueryData<Nip85EventStats | null>(['nip85-event-stats', eventId, statsPubkey], (prev) => ({
+        queryClient.setQueryData<Nip85EventStats | null>(nip85EventStatsKey(eventId, statsPubkey), (prev) => ({
           commentCount: Math.max(prev?.commentCount ?? 0, count),
           repostCount: prev?.repostCount ?? 0,
           reactionCount: prev?.reactionCount ?? 0,
@@ -2446,12 +2511,42 @@ function PostDetailContent({ event }: { event: NostrEvent }) {
             ))}
           </div>
         ) : replyTree.length > 0 ? (
-          <ThreadedReplyList roots={replyTree} />
+          <>
+            {wotReplyPartition.visible.length > 0 && (
+              <ThreadedReplyList roots={wotReplyPartition.visible} />
+            )}
+            {wotReplyPartition.hiddenCount > 0 && (
+              showWotReplies ? (
+                <ThreadedReplyList roots={wotReplyPartition.hidden} />
+              ) : (
+                <WotCollapsedReplies
+                  count={wotReplyPartition.hiddenCount}
+                  onShow={() => setShowWotReplies(true)}
+                />
+              )
+            )}
+          </>
+        ) : repliesError || repliesRelayReachable === false ? (
+          <CommentsReadError noun="replies" onRetry={() => void refetchReplies()} />
         ) : !parentEventId ? (
           <div className="py-12 text-center text-muted-foreground text-sm">
             No replies yet. Be the first to reply!
           </div>
         ) : null}
+        {!isKind1 &&
+          commentsData &&
+          commentLimit < 2000 &&
+          commentsData.topLevelComments.length >= commentLimit && (
+            <div className="py-4 text-center">
+              <button
+                type="button"
+                onClick={() => setCommentLimit((amount) => Math.min(2000, amount + 500))}
+                className="rounded-full border border-border px-4 py-1.5 text-xs font-semibold text-primary transition-colors hover:bg-secondary"
+              >
+                Load more comments
+              </button>
+            </div>
+          )}
       </div>
     </div>
   );

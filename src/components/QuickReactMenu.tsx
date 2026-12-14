@@ -1,11 +1,11 @@
-import { useState, useCallback, useMemo } from 'react';
+import { useState, useCallback, useMemo, lazy, Suspense } from 'react';
 import { MoreHorizontal } from 'lucide-react';
 import { useQueryClient } from '@tanstack/react-query';
 import { useNostr } from '@nostrify/react';
 import type { NostrEvent } from '@nostrify/nostrify';
 
 import { CustomEmojiImg } from '@/components/CustomEmoji';
-import { EmojiPicker, type EmojiSelection } from '@/components/EmojiPicker';
+import type { EmojiSelection } from '@/components/EmojiPicker';
 import { isCustomEmoji } from '@/lib/customEmoji';
 import { useNostrPublish } from '@/hooks/useNostrPublish';
 import { usePublishPreferences } from '@/hooks/usePublishPreferences';
@@ -14,10 +14,16 @@ import { rebroadcastEvent } from '@/lib/rebroadcastEvent';
 import { useCurrentUser } from '@/hooks/useCurrentUser';
 import { useEmojiUsage } from '@/hooks/useEmojiUsage';
 import { useCustomEmojis } from '@/hooks/useCustomEmojis';
+
+// Only load emoji-mart + its ~420 KB data set when the full picker is opened.
+const LazyEmojiPicker = lazy(() =>
+  import('@/components/EmojiPicker').then((module) => ({ default: module.EmojiPicker })),
+);
 import { useFeedSettings } from '@/hooks/useFeedSettings';
+import { useAppContext } from '@/hooks/useAppContext';
+import { bumpNip85Counter, nip85StatsKey, restoreNip85Counter } from '@/hooks/useNip85Stats';
 import { cn } from '@/lib/utils';
 import { impactLight } from '@/lib/haptics';
-import type { EventStats } from '@/hooks/useTrending';
 import type { ResolvedEmoji } from '@/lib/customEmoji';
 
 interface QuickReactMenuProps {
@@ -62,6 +68,8 @@ export function QuickReactMenu({
   const { isEnabled } = usePublishPreferences();
   const reactionsEnabled = isEnabled('reactions');
   const queryClient = useQueryClient();
+  const { config } = useAppContext();
+  const statsPubkey = config.nip85StatsPubkey;
   const { trackEmojiUsage, getTopEmojis } = useEmojiUsage();
   const { feedSettings } = useFeedSettings();
   const { emojis: allCustomEmojis } = useCustomEmojis();
@@ -125,16 +133,12 @@ export function QuickReactMenu({
     const resolvedEmoji: ResolvedEmoji = emojiTag
       ? { content: displayEmoji, url: emojiTag[2], name: emojiTag[1] }
       : { content: displayEmoji };
-    const prevStats = queryClient.getQueryData<EventStats>(['event-stats', eventId]);
-    if (prevStats) {
-      queryClient.setQueryData<EventStats>(['event-stats', eventId], {
-        ...prevStats,
-        reactions: prevStats.reactions + 1,
-        reactionEmojis: prevStats.reactionEmojis.some((e) => e.content === displayEmoji)
-          ? prevStats.reactionEmojis
-          : [...prevStats.reactionEmojis, resolvedEmoji],
-      });
-    }
+    const prevStats = bumpNip85Counter(
+      queryClient,
+      nip85StatsKey(eventId, statsPubkey, reactedEvent),
+      'reactionCount',
+      1,
+    );
 
     queryClient.setQueryData<ResolvedEmoji>(['user-reaction', eventId], resolvedEmoji);
 
@@ -159,20 +163,18 @@ export function QuickReactMenu({
           // Rebroadcast the original event alongside the reaction (best-effort).
           if (reactedEvent) rebroadcastEvent(nostr, reactedEvent);
           setTimeout(() => {
-            queryClient.invalidateQueries({ queryKey: ['event-stats', eventId] });
+            queryClient.invalidateQueries({ queryKey: nip85StatsKey(eventId, statsPubkey, reactedEvent) });
             queryClient.invalidateQueries({ queryKey: ['event-interactions', eventId] });
           }, 3000);
         },
         onError: () => {
           setSelectedEmoji(null);
-          if (prevStats) {
-            queryClient.setQueryData<EventStats>(['event-stats', eventId], prevStats);
-          }
+          restoreNip85Counter(queryClient, prevStats);
           queryClient.removeQueries({ queryKey: ['user-reaction', eventId] });
         },
       },
     );
-  }, [user, eventId, eventPubkey, eventKind, reactedEvent, nostr, onReact, publishEvent, queryClient, trackEmojiUsage, onClose, reactionsEnabled]);
+  }, [user, eventId, eventPubkey, eventKind, reactedEvent, nostr, onReact, publishEvent, queryClient, trackEmojiUsage, onClose, reactionsEnabled, statsPubkey]);
 
   /** Handle selection from the quick buttons (native or custom emoji). */
   const handleQuickSelect = useCallback((emoji: string) => {
@@ -208,7 +210,9 @@ export function QuickReactMenu({
         className={cn('rounded-xl shadow-xl overflow-hidden bg-popover border border-border', className)}
         onClick={(e) => e.stopPropagation()}
       >
-        <EmojiPicker customEmojis={customEmojis} onSelect={handlePickerSelect} />
+        <Suspense fallback={null}>
+          <LazyEmojiPicker customEmojis={customEmojis} onSelect={handlePickerSelect} />
+        </Suspense>
       </div>
     );
   }

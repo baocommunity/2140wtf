@@ -82,7 +82,8 @@ async function fetchRelayMarkets(category: string, status: 'active' | 'all', sig
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), QUERY_TIMEOUT_MS);
 
-  signal?.addEventListener("abort", () => controller.abort(), { once: true });
+  if (signal?.aborted) controller.abort();
+  else signal?.addEventListener("abort", () => controller.abort(), { once: true });
 
   const filter: NostrFilter = {
     kinds: [BAO_MARKET_KIND],
@@ -140,13 +141,14 @@ export function useBaoPredictionMarkets(category: string = "all", status: 'activ
       const timeoutId = setTimeout(() => controller.abort(), QUERY_TIMEOUT_MS);
 
       if (signal) {
-        signal?.addEventListener("abort", () => controller.abort(), { once: true });
+        if (signal?.aborted) controller.abort();
+  else signal?.addEventListener("abort", () => controller.abort(), { once: true });
       }
 
       try {
         if (source === "relay") {
           // Relay-only source: definitions only, no API involvement.
-          const relayMarkets = await fetchRelayMarkets(category, status, undefined);
+          const relayMarkets = await fetchRelayMarkets(category, status, signal);
           return { markets: relayMarkets, apiUnavailable: false };
         }
 
@@ -167,23 +169,27 @@ export function useBaoPredictionMarkets(category: string = "all", status: 'activ
         // both: API empty/unreachable -> relay definitions as fallback.
         // fetchRelayMarkets owns its timeout; don't pass the API-phase
         // controller, which may already be aborted.
-        const relayMarkets = await fetchRelayMarkets(category, status, undefined);
+        const relayMarkets = await fetchRelayMarkets(category, status, signal);
         return { markets: relayMarkets, apiUnavailable: true };
       } finally {
         clearTimeout(timeoutId);
       }
     },
-    staleTime: 2 * 60 * 1000,
+    staleTime: 30 * 1000,
     gcTime: 5 * 60 * 1000,
     refetchOnMount: "always",
-    // While the markets API is unreachable we keep polling so odds and
-    // volume reappear as soon as it recovers, without hammering it once
-    // it is healthy (the interval switches off when data comes back).
-    refetchInterval: (query) => (query.state.data?.apiUnavailable ? 30_000 : false),
+    // Odds and volume move; refresh the visible page like the sidebar widget.
+    // Background tabs stay quiet.
+    refetchInterval: 30_000,
+    refetchIntervalInBackground: false,
+    refetchOnWindowFocus: true,
   });
 
   // Live subscription: keep a persistent REQ open so new/updated markets flow in.
   // Batch incoming events to avoid re-rendering the grid on every single event.
+  // Read the network once per effect run: a Back/Forward `?network=` change must
+  // reconnect and stop writing the old relay's events into the new query key.
+  const network = baoMarketNetwork();
   useEffect(() => {
     if (source === "api") return;
     const relay = new NRelay1(baoMarketsRelay());
@@ -192,14 +198,13 @@ export function useBaoPredictionMarkets(category: string = "all", status: 'activ
     const since = Math.floor(Date.now() / 1000);
     const filter: NostrFilter = {
       kinds: [BAO_MARKET_KIND],
-      "#n": [baoMarketNetwork()],
+      "#n": [network],
       limit: QUERY_LIMIT,
       since,
     };
     if (category !== "all") {
       filter["#category"] = [category];
     }
-    const now = Math.floor(Date.now() / 1000);
 
     const pending: NostrEvent[] = [];
     let flushTimer: ReturnType<typeof setTimeout> | null = null;
@@ -208,36 +213,49 @@ export function useBaoPredictionMarkets(category: string = "all", status: 'activ
       flushTimer = null;
       if (pending.length === 0 || controller.signal.aborted) return;
 
+      // Read the clock per flush: a long-lived subscription used to compare
+      // against the mount time and kept ended markets in the active list.
+      const now = Math.floor(Date.now() / 1000);
       const events = pending.splice(0, pending.length);
       const queryKey = getQueryKey(category, status, source);
 
-      queryClient.setQueryData<BaoMarket[]>(queryKey, (old = []) => {
-        const seenEventIds = new Set<string>();
-        const byMarket = new Map<string, BaoMarket>();
-        for (const m of old) byMarket.set(`${m.creatorPubkey}:${m.marketId}`, m);
+      // The query data is an envelope, not a bare array. Writing an array here
+      // made `data?.markets` undefined and silently blanked the grid whenever
+      // a live market event arrived in Relay/Both source modes.
+      queryClient.setQueryData<{ markets: BaoMarket[]; apiUnavailable: boolean }>(
+        queryKey,
+        (old) => {
+          const previous = old ?? { markets: [], apiUnavailable: false };
+          const seenEventIds = new Set<string>();
+          const byMarket = new Map<string, BaoMarket>();
+          for (const m of previous.markets) byMarket.set(`${m.creatorPubkey}:${m.marketId}`, m);
 
-        let changed = false;
-        for (const event of events) {
-          if (seenEventIds.has(event.id)) continue;
-          seenEventIds.add(event.id);
-          if (old.some((m) => m.rawEvent.id === event.id)) continue;
+          let changed = false;
+          for (const event of events) {
+            if (seenEventIds.has(event.id)) continue;
+            seenEventIds.add(event.id);
+            if (previous.markets.some((m) => m.rawEvent.id === event.id)) continue;
 
-          const parsed = parseBaoMarket(event);
-          if (!parsed) continue;
-          if (status === 'active' && !isMarketActive(parsed, now)) continue;
+            const parsed = parseBaoMarket(event);
+            if (!parsed) continue;
+            if (status === 'active' && !isMarketActive(parsed, now)) continue;
 
-          const key = `${parsed.creatorPubkey}:${parsed.marketId}`;
-          const existing = byMarket.get(key);
-          if (existing && existing.createdAt >= parsed.createdAt) continue;
+            const key = `${parsed.creatorPubkey}:${parsed.marketId}`;
+            const existing = byMarket.get(key);
+            if (existing && existing.createdAt >= parsed.createdAt) continue;
 
-          byMarket.set(key, parsed);
-          changed = true;
-        }
+            byMarket.set(key, parsed);
+            changed = true;
+          }
 
-        if (!changed) return old;
+          if (!changed) return old;
 
-        return Array.from(byMarket.values()).sort((a, b) => b.createdAt - a.createdAt);
-      });
+          return {
+            ...previous,
+            markets: Array.from(byMarket.values()).sort((a, b) => b.createdAt - a.createdAt),
+          };
+        },
+      );
     }
 
     function scheduleFlush() {
@@ -268,7 +286,7 @@ export function useBaoPredictionMarkets(category: string = "all", status: 'activ
       if (flushTimer) clearTimeout(flushTimer);
       relay.close().catch(() => {});
     };
-  }, [category, status, source, queryClient]);
+  }, [category, status, source, network, queryClient]);
 
   const { data, ...rest } = query;
   return {
@@ -284,7 +302,7 @@ export function useBaoPredictionMarkets(category: string = "all", status: 'activ
  */
 export function useBaoMarketCategories() {
   return useQuery({
-    queryKey: ["bao-market-categories"],
+    queryKey: ["bao-market-categories", baoMarketNetwork()],
     queryFn: ({ signal }) => fetchBaoMarketCategories(signal),
     staleTime: 5 * 60 * 1000,
     gcTime: 10 * 60 * 1000,

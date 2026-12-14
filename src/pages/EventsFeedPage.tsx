@@ -20,12 +20,13 @@ import { useCurrentUser } from "@/hooks/useCurrentUser";
 import { useFeed } from "@/hooks/useFeed";
 import { useFeedTab } from "@/hooks/useFeedTab";
 import { useInfiniteScroll } from "@/hooks/useInfiniteScroll";
+import { useIsOnline } from "@/hooks/useIsOnline";
 import { useMuteList } from "@/hooks/useMuteList";
 import { usePageRefresh } from "@/hooks/usePageRefresh";
 import { isUpcoming } from "@/hooks/useCalendarEvents";
 import { getExtraKindDef } from "@/lib/extraKinds";
 import { isEventMuted } from "@/lib/muteHelpers";
-import { parseCalendarEvent, type CalendarEvent } from "@/lib/nip29";
+import { compareCalendarEventsForFeed, parseCalendarEvent, type CalendarEvent } from "@/lib/nip29";
 import { sidebarItemIcon } from "@/lib/sidebarItems";
 import { cn } from "@/lib/utils";
 
@@ -75,6 +76,7 @@ export function EventsFeedPage() {
   const { config } = useAppContext();
   const { user } = useCurrentUser();
   const { muteItems } = useMuteList();
+  const isOnline = useIsOnline();
 
   const [activeTab, setActiveTab] = useFeedTab<FeedTab>("events", ["follows", "global"], "global");
   const [createOpen, setCreateOpen] = useState(false);
@@ -102,6 +104,10 @@ export function EventsFeedPage() {
     fetchNextPage,
     hasNextPage,
     isFetchingNextPage,
+    isFetching,
+    isError,
+    isFetchNextPageError,
+    refetch,
   } = feedQuery;
 
   const { scrollRef } = useInfiniteScroll({
@@ -109,6 +115,8 @@ export function EventsFeedPage() {
     isFetchingNextPage,
     fetchNextPage,
     pageCount: rawData?.pages?.length,
+    isError,
+    isFetchNextPageError,
   });
 
   // Flatten, deduplicate, filter muted, then sort: future events first
@@ -159,15 +167,22 @@ export function EventsFeedPage() {
       return byCalendarCoord.get(key) === item;
     });
 
+    // Sort by parsed NIP-52 dates, not `parseInt` — for date-only events
+    // `parseInt("2026-12-11")` is 2026, which made every one look long past.
+    const parsedById = new Map<string, CalendarEvent>();
+    for (const item of deduped) {
+      const parsed = parseCalendarEvent(item.event);
+      if (parsed) parsedById.set(item.event.id, parsed);
+    }
+
     return deduped.sort((a, b) => {
-      const aStart = parseInt(getTag(a.event.tags, "start") ?? "0", 10);
-      const bStart = parseInt(getTag(b.event.tags, "start") ?? "0", 10);
-      const aFuture = aStart >= now;
-      const bFuture = bStart >= now;
-      if (aFuture && !bFuture) return -1;
-      if (!aFuture && bFuture) return 1;
-      if (aFuture && bFuture) return aStart - bStart;
-      return bStart - aStart;
+      const ac = parsedById.get(a.event.id);
+      const bc = parsedById.get(b.event.id);
+      if (ac && bc) return compareCalendarEventsForFeed(ac, bc, now);
+      // Unparseable entries have no date; keep them at the bottom.
+      if (ac) return -1;
+      if (bc) return 1;
+      return 0;
     });
   }, [rawData?.pages, muteItems]);
 
@@ -202,6 +217,15 @@ export function EventsFeedPage() {
   }, [filteredItems]);
 
   const showSkeleton = isPending || (isLoading && !rawData);
+
+  // Every loaded page timed out before any relay answered: zero events is a
+  // connection failure, not an empty calendar. Partial (or fully loaded) data
+  // is rendered as-is by the branches below.
+  const relayUnreachable =
+    !!rawData?.pages?.length &&
+    (rawData.pages as { relayReachable?: boolean }[]).every(
+      (page) => page.relayReachable === false,
+    );
 
   return (
     <main className="max-w-2xl mx-auto">
@@ -239,7 +263,7 @@ export function EventsFeedPage() {
           <Input
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search events, places, #tags"
+            placeholder="Filter loaded events, places, #tags"
             className="pl-8 h-8 text-sm"
           />
         </div>
@@ -339,11 +363,35 @@ export function EventsFeedPage() {
               </div>
             )}
           </div>
+        ) : isError && feedItems.length === 0 ? (
+          <FeedEmptyState
+            message="Something went wrong loading events."
+            onRetry={() => refetch()}
+            isRetrying={isFetching}
+            isOffline={!isOnline}
+            onSwitchToGlobal={
+              activeTab === "follows" ? () => setActiveTab("global") : undefined
+            }
+          />
+        ) : relayUnreachable && feedItems.length === 0 ? (
+          <FeedEmptyState
+            message={
+              activeTab === "follows"
+                ? "Couldn't reach any relay, so events from people you follow didn't load. This may not mean there are none."
+                : "Couldn't reach any relay, so calendar events didn't load. This may not mean there are none."
+            }
+            onRetry={() => refetch()}
+            isRetrying={isFetching}
+            isOffline={!isOnline}
+            onSwitchToGlobal={
+              activeTab === "follows" ? () => setActiveTab("global") : undefined
+            }
+          />
         ) : (
           <FeedEmptyState
             message={
               feedItems.length > 0
-                ? "No events match these filters."
+                ? "No loaded events match these filters."
                 : activeTab === "follows"
                   ? "No events from people you follow yet."
                   : "No calendar events found. Check your relay connections or try again later."

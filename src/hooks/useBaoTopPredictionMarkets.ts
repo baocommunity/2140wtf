@@ -33,7 +33,8 @@ async function fetchActiveRelayMarkets(signal: AbortSignal): Promise<BaoMarket[]
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), QUERY_TIMEOUT_MS);
 
-  signal.addEventListener('abort', () => controller.abort(), { once: true });
+  if (signal.aborted) controller.abort();
+  else signal.addEventListener('abort', () => controller.abort(), { once: true });
 
   try {
     const events = await relay.query([{ kinds: [BAO_MARKET_KIND], '#n': [baoMarketNetwork()], limit: 500 }], {
@@ -80,8 +81,14 @@ export function useBaoTopPredictionMarkets() {
 
       return fetchActiveRelayMarkets(signal);
     },
-    staleTime: 2 * 60 * 1000,
+    staleTime: 30 * 1000,
     gcTime: 5 * 60 * 1000,
+    // The sidebar widget stays open for whole sessions; poll so odds and
+    // volume move instead of freezing at whatever loaded on mount. Background
+    // tabs stay quiet.
+    refetchInterval: 30 * 1000,
+    refetchIntervalInBackground: false,
     refetchOnMount: 'always',
+    refetchOnWindowFocus: true,
   });
 }

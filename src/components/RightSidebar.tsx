@@ -1,5 +1,6 @@
 import { Link } from 'react-router-dom';
 import { LinkFooter } from '@/components/LinkFooter';
+import { FailedReadState } from '@/components/FailedReadState';
 import { useOpenPost } from '@/hooks/useOpenPost';
 import { X } from 'lucide-react';
 import { Avatar, AvatarImage, AvatarFallback } from '@/components/ui/avatar';
@@ -12,7 +13,7 @@ import { useMuteList } from '@/hooks/useMuteList';
 import { isEventMuted } from '@/lib/muteHelpers';
 import { VerifiedNip05Text } from '@/components/Nip05Badge';
 import { formatNumber } from '@/lib/formatNumber';
-import { timeAgo } from '@/lib/timeAgo';
+import { timeAgo, useNow } from '@/lib/timeAgo';
 import { NSchema as n } from '@nostrify/nostrify';
 import { nip19 } from 'nostr-tools';
 import type { NostrEvent } from '@nostrify/nostrify';
@@ -42,8 +43,20 @@ export { TrendSparkline };
 export function RightSidebar() {
   const isXl = useIsXl();
 
-  const { data: trendingTagsResult, isLoading: tagsLoading } = useTrendingTags(isXl);
-  const { data: rawHotPosts, isLoading: hotLoading } = useSortedPosts('hot', 5, isXl);
+  const {
+    data: trendingTagsResult,
+    isLoading: tagsLoading,
+    isFetching: tagsFetching,
+    relayReachable: tagsReachable,
+    refetch: refetchTags,
+  } = useTrendingTags(isXl);
+  const {
+    data: rawHotPosts,
+    isLoading: hotLoading,
+    isFetching: hotFetching,
+    relayReachable: hotReachable,
+    refetch: refetchHotPosts,
+  } = useSortedPosts('hot', 5, isXl);
   const { data: latestAccounts, isLoading: accountsLoading } = useLatestAccounts(isXl);
   const { muteItems } = useMuteList();
   const [dismissedAccounts, setDismissedAccounts] = useLocalStorage<string[]>('dismissed-new-accounts', []);
@@ -114,6 +127,13 @@ export function RightSidebar() {
               </Link>
             ))}
           </div>
+        ) : tagsReachable === false ? (
+          <FailedReadState
+            message="Couldn't reach any relay, so trends didn't load."
+            onRetry={() => { void refetchTags(); }}
+            isRetrying={tagsFetching}
+            className="py-4"
+          />
         ) : (
           <p className="text-sm text-muted-foreground">No trends available.</p>
         )}
@@ -145,6 +165,13 @@ export function RightSidebar() {
               <HotPostCard key={event.id} event={event} />
             ))}
           </div>
+        ) : hotReachable === false ? (
+          <FailedReadState
+            message="Couldn't reach any relay, so hot posts didn't load."
+            onRetry={() => { void refetchHotPosts(); }}
+            isRetrying={hotFetching}
+            className="py-4"
+          />
         ) : (
           <p className="text-sm text-muted-foreground">No hot posts right now.</p>
         )}
@@ -184,6 +211,7 @@ export function RightSidebar() {
 
 /** Compact hot post card for the sidebar. */
 function HotPostCard({ event }: { event: NostrEvent }) {
+  const now = useNow();
   const author = useAuthor(event.pubkey);
   const metadata = author.data?.metadata;
   const avatarShape = getAvatarShape(metadata);
@@ -217,7 +245,7 @@ function HotPostCard({ event }: { event: NostrEvent }) {
             <EmojifiedText tags={author.data.event.tags}>{displayName}</EmojifiedText>
           ) : displayName}
         </span>
-        <span className="text-xs text-muted-foreground shrink-0">· {timeAgo(event.created_at)}</span>
+        <span className="text-xs text-muted-foreground shrink-0">· {timeAgo(event.created_at, now)}</span>
       </div>
       <p className="text-[13px] text-muted-foreground leading-snug line-clamp-2">{snippet}</p>
     </button>

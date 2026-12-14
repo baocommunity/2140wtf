@@ -6,7 +6,9 @@ import { useInView } from 'react-intersection-observer';
 import { AppHandlerContent } from '@/components/AppHandlerContent';
 import { ARC_OVERHANG_PX } from '@/components/ArcBackground';
 import { ClientMetrics } from '@/components/ClientMetrics';
+import { CommentsReadError } from '@/components/CommentsReadError';
 import { EventActionHeader } from '@/components/NoteCard';
+import { FailedReadState } from '@/components/FailedReadState';
 import { NoteCard } from '@/components/NoteCard';
 import { SubHeaderBar } from '@/components/SubHeaderBar';
 import { TabButton } from '@/components/TabButton';
@@ -99,7 +101,8 @@ export function AppHandlerDetailPage({ event }: { event: NostrEvent }) {
  * Infinite-scroll feed of every event posted through this client, queried via
  * the 2140.wtf relay's NIP-50 `client:<addr>` search extension.
  */
-function AppHandlerFeedTab({ addr }: { addr: string }) {
+/** Feed tab for a client handler. Exported for tests. */
+export function AppHandlerFeedTab({ addr }: { addr: string }) {
   const { muteItems } = useMuteList();
   const { ref: sentinelRef, inView } = useInView({ threshold: 0, rootMargin: '400px' });
 
@@ -111,6 +114,8 @@ function AppHandlerFeedTab({ addr }: { addr: string }) {
   const {
     data,
     isLoading,
+    isError,
+    refetch,
     fetchNextPage,
     hasNextPage,
     isFetchingNextPage,
@@ -145,11 +150,21 @@ function AppHandlerFeedTab({ addr }: { addr: string }) {
       });
   }, [data?.pages, muteItems, addr]);
 
+  const relayReachable = data?.pages.some((page) => page.relayReachable);
+
   if (isLoading && feedItems.length === 0) {
     return <FeedSkeleton />;
   }
 
   if (feedItems.length === 0) {
+    if (isError || relayReachable === false) {
+      return (
+        <FailedReadState
+          message="Couldn't load posts from this app."
+          onRetry={() => { void refetch(); }}
+        />
+      );
+    }
     return (
       <div className="py-16 flex flex-col items-center gap-3 text-center px-8">
         <Package className="size-8 text-muted-foreground/30" />
@@ -206,7 +221,12 @@ function FeedSkeleton() {
 /** NIP-22 comments addressed to the handler event (indexed by #A). */
 function AppHandlerCommentsTab({ event }: { event: NostrEvent }) {
   const { muteItems } = useMuteList();
-  const { data: commentsData, isLoading } = useComments(event, 500);
+  const {
+    data: commentsData,
+    isLoading,
+    isError,
+    refetch,
+  } = useComments(event, 500);
 
   const orderedReplies = useMemo(() => {
     const topLevel = commentsData?.topLevelComments ?? [];
@@ -230,6 +250,8 @@ function AppHandlerCommentsTab({ event }: { event: NostrEvent }) {
         <CommentsSkeleton />
       ) : orderedReplies.length > 0 ? (
         <FlatThreadedReplyList replies={orderedReplies} />
+      ) : isError ? (
+        <CommentsReadError onRetry={() => void refetch()} />
       ) : (
         <div className="py-16 flex flex-col items-center gap-3 text-center px-8">
           <MessageCircle className="size-8 text-muted-foreground/30" />

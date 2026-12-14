@@ -116,8 +116,8 @@ export function isBaoRailLive(rail: BaoRail): boolean {
 export const BAO_MARKETS_URL = 'https://bao.markets';
 
 /** Base URL of the bao.markets API (no trailing slash). */
-export function baoApiBase(): string {
-  if (getBaoNetwork() === 'testnet') return baoNetworkEndpoints('testnet').fundApi;
+export function baoApiBase(network: import('@/lib/baoNetwork').BaoNetworkId = getBaoNetwork()): string {
+  if (network === 'testnet') return baoNetworkEndpoints('testnet').fundApi;
   const fromEnv = (import.meta.env.VITE_BAO_FUNDRAISING_API_URL as string | undefined)?.replace(/\/+$/, '');
   if (fromEnv) return fromEnv;
   // No local API: dev and deployed builds alike talk to the public bao.markets
@@ -272,9 +272,15 @@ export async function createFundraiser(
 /** Kind of the ₿AO Fund campaign-creation intent the bao.markets bridge ingests. */
 export const BAO_FUNDRAISER_CREATE_KIND = 38003;
 
-/** Relay the bao.markets bridge subscribes to for creation intents. */
+/**
+ * Relay the bao.markets bridge subscribes to for creation intents.
+ *
+ * Default to the canonical `relay.bao.markets` host: the dotted
+ * `bao.network` names are aliases that have lapsed before. Override with
+ * VITE_BAO_RELAY_URL for a local/private relay.
+ */
 export function baoRelayUrl(): string {
-  return (import.meta.env.VITE_BAO_RELAY_URL as string | undefined) ?? 'wss://relay.bao.network';
+  return (import.meta.env.VITE_BAO_RELAY_URL as string | undefined) ?? 'wss://relay.bao.markets';
 }
 
 /**

@@ -71,6 +71,7 @@ import { useBadgeFeed } from "@/hooks/useBadgeFeed";
 import { useCurrentUser } from "@/hooks/useCurrentUser";
 import { useFeedTab } from "@/hooks/useFeedTab";
 import { useInfiniteScroll } from "@/hooks/useInfiniteScroll";
+import { useIsOnline } from "@/hooks/useIsOnline";
 import { useNostrPublish } from "@/hooks/useNostrPublish";
 import { type PendingBadge, usePendingBadges } from "@/hooks/usePendingBadges";
 import { useProfileBadges } from "@/hooks/useProfileBadges";
@@ -1081,6 +1082,7 @@ function EditBadgeForm({
 
 function FollowsFeedTab({ onRefresh }: { onRefresh: () => Promise<void> }) {
   const { user } = useCurrentUser();
+  const isOnline = useIsOnline();
   const feedQuery = useBadgeFeed("follows");
 
   const {
@@ -1090,6 +1092,10 @@ function FollowsFeedTab({ onRefresh }: { onRefresh: () => Promise<void> }) {
     fetchNextPage,
     hasNextPage,
     isFetchingNextPage,
+    isFetching,
+    isError,
+    isFetchNextPageError,
+    refetch,
   } = feedQuery;
 
   const { scrollRef } = useInfiniteScroll({
@@ -1097,11 +1103,19 @@ function FollowsFeedTab({ onRefresh }: { onRefresh: () => Promise<void> }) {
     isFetchingNextPage,
     fetchNextPage,
     pageCount: rawData?.pages?.length,
+    isError,
+    isFetchNextPageError,
   });
 
-  const feedEvents = deduplicateEvents(rawData?.pages as NostrEvent[][]);
+  const feedEvents = deduplicateEvents(rawData?.pages?.map((page) => page.events));
 
   const showSkeleton = isPending || (isLoading && !rawData);
+
+  // Every loaded page timed out before any relay answered: zero activity is a
+  // connection failure, not evidence that no badge activity exists.
+  const relayUnreachable =
+    !!rawData?.pages?.length &&
+    rawData.pages.every((page) => page.relayReachable === false);
 
   return (
     <PullToRefresh onRefresh={onRefresh}>
@@ -1126,6 +1140,24 @@ function FollowsFeedTab({ onRefresh }: { onRefresh: () => Promise<void> }) {
             </div>
           )}
         </div>
+      ) : isError ? (
+        <FeedEmptyState
+          message="Something went wrong loading badge activity."
+          onRetry={() => refetch()}
+          isRetrying={isFetching}
+          isOffline={!isOnline}
+        />
+      ) : relayUnreachable ? (
+        <FeedEmptyState
+          message={
+            user
+              ? "Couldn't reach any relay, so badge activity from people you follow didn't load. This may not mean there is none."
+              : "Couldn't reach any relay, so badge activity didn't load. This may not mean there is none."
+          }
+          onRetry={() => refetch()}
+          isRetrying={isFetching}
+          isOffline={!isOnline}
+        />
       ) : (
         <FeedEmptyState message={user ? "No badge activity from people you follow yet." : "No badge activity found yet."} />
       )}

@@ -3,9 +3,11 @@ import { Link } from 'react-router-dom';
 import { BookOpen, Bird, Droplets, ExternalLink, FileText, Globe, MapPin, Package, Play, Stars, User, Users, Wind } from 'lucide-react';
 import { nip19 } from 'nostr-tools';
 import { Avatar, AvatarImage, AvatarFallback } from '@/components/ui/avatar';
+import { Button } from '@/components/ui/button';
 import { getAvatarShape } from '@/lib/avatarShape';
 import { Skeleton } from '@/components/ui/skeleton';
 import { ExternalFavicon } from '@/components/ExternalFavicon';
+import { FailedReadState } from '@/components/FailedReadState';
 import { LinkEmbed } from '@/components/LinkEmbed';
 import { WikipediaIcon } from '@/components/icons/WikipediaIcon';
 import { BitcoinTxPreview, BitcoinAddressPreview } from '@/components/BitcoinContentHeader';
@@ -87,7 +89,7 @@ function WikidataEntityHeader({ id, url }: { id: string; url: string }) {
 const WIKI_ARTICLE_MAX_HEIGHT = 160; // px — extract taller than this gets truncated
 
 function WikipediaArticleHeader({ title, url }: { title: string; url: string }) {
-  const { data: wiki, isLoading } = useWikipediaSummary(title);
+  const { data: wiki, isLoading, isError, isFetching, refetch } = useWikipediaSummary(title);
   // Resolve a reference recording from the article (if any). Shares a
   // queryKey with BirdSongPlayer's internal lookup so this second
   // subscription is cache-hit and free — we only use the result here
@@ -128,7 +130,23 @@ function WikipediaArticleHeader({ title, url }: { title: string; url: string }) 
     );
   }
 
-  // Fallback to generic link preview if Wikipedia API returned nothing
+  // The API failed (network/5xx): the article may well exist. Say so
+  // instead of silently swapping in a generic preview that looks like the
+  // page has no content.
+  if (isError) {
+    return (
+      <div className="rounded-2xl border border-border overflow-hidden">
+        <FailedReadState
+          message="Couldn't load the Wikipedia article."
+          onRetry={() => void refetch()}
+          isRetrying={isFetching}
+          className="py-6"
+        />
+      </div>
+    );
+  }
+
+  // A 404 / disambiguation page genuinely has no summary to show.
   if (!wiki) {
     return <LinkEmbed url={url} showActions={false} />;
   }
@@ -253,7 +271,7 @@ function WikipediaArticleHeader({ title, url }: { title: string; url: string }) 
 
 export function BookContentHeader({ isbn }: { isbn: string }) {
   const rawIsbn = isbn.replace('isbn:', '');
-  const { data: book, isLoading } = useBookInfo(rawIsbn);
+  const { data: book, isLoading, isError, isFetching, refetch } = useBookInfo(rawIsbn);
   const displayIsbn = formatIsbn(rawIsbn);
 
   if (isLoading) {
@@ -309,38 +327,54 @@ export function BookContentHeader({ isbn }: { isbn: string }) {
             </div>
 
             <h2 className="text-xl font-bold leading-snug line-clamp-3">
-              {book?.title || 'Unknown Book'}
+              {isError ? 'Book details unavailable' : (book?.title || 'Unknown Book')}
             </h2>
 
-            {authors && (
-              <p className="text-sm text-muted-foreground">
-                by {authors}
-              </p>
-            )}
-
-            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground pt-1">
-              {book?.publish_date && (
-                <span>{book.publish_date}</span>
-              )}
-              {publishers && (
-                <span>{publishers}</span>
-              )}
-              {book?.number_of_pages && (
-                <span>{book.number_of_pages} pages</span>
-              )}
-            </div>
-
-            {book?.subjects && book.subjects.length > 0 && (
-              <div className="flex flex-wrap gap-1.5 pt-2">
-                {book.subjects.map((s) => (
-                  <span
-                    key={s.name}
-                    className="text-xs px-2.5 py-0.5 rounded-full bg-secondary text-muted-foreground"
-                  >
-                    {s.name}
-                  </span>
-                ))}
+            {isError ? (
+              <div role="alert" className="space-y-2 text-sm text-muted-foreground">
+                <p>Couldn&apos;t load book details.</p>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => void refetch()}
+                  disabled={isFetching}
+                >
+                  Retry
+                </Button>
               </div>
+            ) : (
+              <>
+                {authors && (
+                  <p className="text-sm text-muted-foreground">
+                    by {authors}
+                  </p>
+                )}
+
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground pt-1">
+                  {book?.publish_date && (
+                    <span>{book.publish_date}</span>
+                  )}
+                  {publishers && (
+                    <span>{publishers}</span>
+                  )}
+                  {book?.number_of_pages && (
+                    <span>{book.number_of_pages} pages</span>
+                  )}
+                </div>
+
+                {book?.subjects && book.subjects.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5 pt-2">
+                    {book.subjects.map((s) => (
+                      <span
+                        key={s.name}
+                        className="text-xs px-2.5 py-0.5 rounded-full bg-secondary text-muted-foreground"
+                      >
+                        {s.name}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </>
             )}
           </div>
         </div>
@@ -491,7 +525,13 @@ function WeatherWidget({ code }: { code: string }) {
 export function CountryContentHeader({ code }: { code: string }) {
   const info = getCountryInfo(code);
   const wikiTitle = getWikipediaTitle(code);
-  const { data: wiki, isLoading: wikiLoading } = useWikipediaSummary(wikiTitle);
+  const {
+    data: wiki,
+    isLoading: wikiLoading,
+    isError: wikiError,
+    isFetching: wikiFetching,
+    refetch: refetchWiki,
+  } = useWikipediaSummary(wikiTitle);
 
   if (!info) {
     return (
@@ -545,6 +585,16 @@ export function CountryContentHeader({ code }: { code: string }) {
             <Skeleton className="h-4 w-full" />
             <Skeleton className="h-4 w-3/4" />
           </div>
+        ) : wikiError ? (
+          // A failed Wikipedia read used to render nothing here, which looks
+          // like the country simply has no article. The flag/name/weather are
+          // still valid, so keep them and only fail the missing extract.
+          <FailedReadState
+            message="Couldn't load the Wikipedia extract."
+            onRetry={() => void refetchWiki()}
+            isRetrying={wikiFetching}
+            className="py-4 mt-4"
+          />
         ) : wiki?.extract ? (
           <WikipediaExtract extract={wiki.extract} articleUrl={wiki.articleUrl} />
         ) : null}

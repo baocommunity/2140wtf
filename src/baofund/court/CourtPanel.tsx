@@ -14,6 +14,15 @@
  *     into the engine's createCourtInbox and drained with the app's NIP-60
  *     signer (seed/passkey/NIP-07-with-nip44). Signer-less methods see the
  *     wraps as "locked" - an honest degradation, never a fake decrypt.
+ *   - the v0.18.1 lane (CONFIG-gated, read-only): the challenger ladder bond
+ *     schedule (multiples of b0, from the vendored ladder economics), the
+ *     observed case policy, verified escalation requests and the signed
+ *     kind-39009 audit chain. With no host wire contract this build shows
+ *     "not configured"; it never invents a kind, a policy tag or a chain id.
+ *     There is deliberately no publish/escalate path here.
+ *   - the audit HEAD ANCHOR (kind 31337): the host keeps the full chain in
+ *     Postgres and publishes only a signed head receipt. This panel verifies the
+ *     receipt and says "receipt only" - it never claims the chain is verified.
  *
  * Publishing/decrypting never touches key material here: everything goes
  * through the caller-provided signer (same rule as OpenDisputeModal).
@@ -54,9 +63,38 @@ import {
   isTestDispute,
   type CampaignNameSource,
 } from '../lib/court/disputeCopy';
+import { COURT_AUDIT_KIND } from '@/baofund/court-core/courtAudit.js';
+import { disputeAuthorIsChallenger } from '../lib/court/disputeAuthorship';
+import { confirmSupermajority } from '@/baofund/court-core/confirmationMachineCore.js';
+import {
+  escalationCaseId,
+  foldAuditChain,
+  foldCaseLane,
+  ladderBondTable,
+  MAX_AUDIT_ENTRIES,
+  MAX_LANE_EVENTS,
+  type AuditChainView,
+  type CaseLaneView,
+  type LaneEvent,
+} from '../lib/court/caseLane';
+import {
+  courtAuditChainId,
+  courtAuditSigners,
+  courtEscalationKind,
+} from '../lib/court/courtLaneConfig';
+import { getFundNetwork, subscribeFundNetwork } from '../lib/fundNetworkStore';
+import { useCourtAuditAnchors } from '@/hooks/useCourtAuditAnchors';
+import type { CourtAuditAnchorView } from '../lib/court/courtAuditAnchor';
 import './court.css';
 
 const COURT_KIND_DISPUTE = 38025;
+
+/**
+ * Relay read state. An empty map/list is NOT evidence of "nothing on the
+ * relay": the socket may still be connecting, may have failed, or may not
+ * have sent EOSE yet. Every empty-state claim below is gated on this.
+ */
+type CourtRelayState = 'connecting' | 'online' | 'error';
 
 /** Module-level clock: keeps Date.now out of component scope (react-hooks
  *  purity lint) - handlers call this at event time, never render time. */
@@ -101,13 +139,21 @@ interface CandidacyRow {
 
 interface InboxRow {
   wrapId: string;
+  /** LOCAL sighting time (unix seconds) - when this client first observed it. */
   firstSeen: number;
+  /** The wrap's own `created_at` (sender clock), kept for the tooltip. */
+  senderCreatedAt: number;
   relays: readonly string[];
 }
 
 /** Event → viewer-rumor shape check for dispute rows (round-1 rule: the
  *  dispute fold's parse already verifies signatures in disputeStatus.ts). */
 function toRow(e: { id: string; pubkey: string; created_at: number; tags: string[][] }): DisputeRow | null {
+  // Discovery has no escrow party record, so it enforces the one authorship
+  // relation the signed event itself carries: the author must be the
+  // `challenger` it names. A third party cannot file an "open dispute" about
+  // another escrow. The fold remains the authority for actual party membership.
+  if (!disputeAuthorIsChallenger(e)) return null;
   const escrow = e.tags.find((t) => t[0] === 'market')?.[1]
     ?? e.tags.find((t) => t[0] === 'escrow')?.[1];
   if (!escrow) return null;
@@ -134,6 +180,10 @@ export function CourtPanel(props: CourtPanelProps): React.ReactElement {
   const [inbox, setInbox] = React.useState<InboxRow[]>([]);
   const [status, setStatus] = React.useState<string | null>(null);
   const [error, setError] = React.useState<string | null>(null);
+  // Connection/backfill state for the public relay subscription. `synced` is
+  // set only on EOSE: before that, "no disputes" would be a guess.
+  const [relayState, setRelayState] = React.useState<CourtRelayState>('connecting');
+  const [synced, setSynced] = React.useState(false);
   const [round, setRound] = React.useState(1);
   const [marketVolume, setMarketVolume] = React.useState(200_000);
   // ── S6 state: vote events per dispute + the selected dispute + vote draft ──
@@ -145,6 +195,15 @@ export function CourtPanel(props: CourtPanelProps): React.ReactElement {
   // the roster index was never read, so a first-time juror could never vote.
   const [selectionByIdx, setSelectionByIdx] = React.useState<Map<string, Map<string, number>>>(new Map());
   const [thresholds, setThresholds] = React.useState<Map<string, number>>(new Map());
+  // ── v0.18.1 lane state: escalation requests + the signed audit chain ──
+  // Both are CONFIG-gated. With no wire contract in this build there is no
+  // filter and no subscription, and the panel says "not configured" instead of
+  // reporting "0 escalations" for a lane it never asked about.
+  const escalationKind = React.useMemo(() => courtEscalationKind(), []);
+  const auditSigners = React.useMemo(() => courtAuditSigners(), []);
+  const auditChainId = React.useMemo(() => courtAuditChainId(), []);
+  const [escalationEvents, setEscalationEvents] = React.useState<LaneEvent[]>([]);
+  const [auditEvents, setAuditEvents] = React.useState<LaneEvent[]>([]);
   // My local commit store: salt AND the committed outcome. Losing either
   // forfeits the bond (α=1.0 non-reveal / hash mismatch); a legacy bare-salt
   // record is migrated structurally (outcome null → live select fallback).
@@ -207,9 +266,85 @@ export function CourtPanel(props: CourtPanelProps): React.ReactElement {
     try { return calculateBondAmount(marketVolume, round); } catch { return null; }
   }, [marketVolume, round]);
 
+  // ── v0.18.1 lane folds (pure; no reducer is ever run here) ──
+  // Grouping by case is untrusted bookkeeping - the fold re-verifies and
+  // re-binds every event, so a forged caseId can only file an event under a
+  // case whose fold then refuses it.
+  const laneEventsByCase = React.useMemo(() => {
+    const byCase = new Map<string, LaneEvent[]>();
+    if (escalationKind === null) return byCase;
+    for (const event of escalationEvents) {
+      const caseId = escalationCaseId(event);
+      if (!caseId) continue;
+      const list = byCase.get(caseId);
+      if (list) list.push(event);
+      else byCase.set(caseId, [event]);
+    }
+    return byCase;
+  }, [escalationEvents, escalationKind]);
+
+  const lanes = React.useMemo(() => {
+    const byCase = new Map<string, CaseLaneView>();
+    if (escalationKind === null) return byCase;
+    for (const [caseId, events] of laneEventsByCase) {
+      byCase.set(caseId, foldCaseLane({
+        caseId,
+        expectedKind: escalationKind,
+        events,
+        policy: { rosterSize: thresholds.get(caseId) ?? null },
+      }));
+    }
+    return byCase;
+  }, [escalationKind, laneEventsByCase, thresholds]);
+
+  const laneFor = React.useCallback(
+    (d: DisputeRow): CaseLaneView =>
+      lanes.get(d.eventId) ?? foldCaseLane({
+        caseId: d.eventId,
+        // Nothing observes escalations without a kind, and an empty event list
+        // folds to the bond/policy reference either way.
+        expectedKind: escalationKind ?? 0,
+        events: [],
+        policy: { rosterSize: thresholds.get(d.eventId) ?? null },
+      }),
+    [lanes, escalationKind, thresholds],
+  );
+
+  const audit = React.useMemo(
+    () => foldAuditChain({
+      events: auditEvents,
+      allowedSigners: auditSigners,
+      expectedChainId: auditChainId,
+    }),
+    [auditEvents, auditSigners, auditChainId],
+  );
+
+  // The published receipt: the host keeps the full chain and publishes only a
+  // signed head anchor. The universe switch is read from the fund store so the
+  // anchor follows the same demo|testnet choice as the panel's relay.
+  const network = React.useSyncExternalStore(subscribeFundNetwork, getFundNetwork);
+  const anchor = useCourtAuditAnchors(network);
+
+  // The reference ladder schedule. The case challenge bond b0 is not published
+  // in an escalation request (a hash and a txid, never an amount), so the table
+  // is multiples only - and every case may declare a lower cap than the ceiling.
+  const ladderReference = React.useMemo(() => ladderBondTable(), []);
+
   // ── Relay subscribe: disputes (public), my candidacies, my gift wraps ──
   React.useEffect(() => {
     if (!relayUrl) return;
+    // One relay per universe: a switch must not leave the other deployment's
+    // disputes/inbox on screen while the new query is in flight.
+    setDisputes(new Map());
+    setCandidacies(new Map());
+    setInbox([]);
+    setVoteEvents(new Map());
+    setSelectionByIdx(new Map());
+    setThresholds(new Map());
+    setEscalationEvents([]);
+    setAuditEvents([]);
+    setRelayState('connecting');
+    setSynced(false);
     let ws: WebSocket | null = null;
     let closed = false;
     let attempt = 0;
@@ -224,23 +359,50 @@ export function CourtPanel(props: CourtPanelProps): React.ReactElement {
     // S6: the vendor dispute id (39025 id) drives the vote query; all public.
     filters.push({ kinds: [BAO_COURT_VOTE_COMMIT_KIND, BAO_COURT_VOTE_REVEAL_KIND], limit: 200 });
     filters.push({ kinds: [BAO_COURT_SELECTION_KIND], limit: 50 });
+    // v0.18.1 lane: only asked for when this build actually has a contract for
+    // it. No kind -> no filter -> the UI shows "not configured", never a zero.
+    if (escalationKind !== null) {
+      filters.push({ kinds: [escalationKind], limit: MAX_LANE_EVENTS });
+    }
+    if (auditSigners.length > 0) {
+      filters.push({ kinds: [COURT_AUDIT_KIND], authors: [...auditSigners], limit: MAX_AUDIT_ENTRIES });
+    }
     const open = () => {
       if (closed) return;
       try { ws = new WebSocket(relayUrl); } catch { schedule(); return; }
       ws.onopen = () => {
         attempt = 0;
+        if (!closed) setRelayState('online');
         try { ws?.send(JSON.stringify(['REQ', 'court-s4', ...filters])); } catch { /* retry via onclose */ }
       };
       ws.onmessage = (m) => {
         let msg: unknown;
         try { msg = JSON.parse(String(m.data)); } catch { return; }
-        if (!Array.isArray(msg) || msg[0] !== 'EVENT') return;
+        if (!Array.isArray(msg)) return;
+        // EOSE is the relay's "backfill finished" signal. Until it arrives the
+        // empty list is just "not read yet", never "no disputes".
+        if (msg[0] === 'EOSE') {
+          if (!closed) {
+            setSynced(true);
+            setRelayState('online');
+          }
+          return;
+        }
+        if (msg[0] !== 'EVENT') return;
         const ev = msg[2] as { id: string; pubkey: string; kind: number; created_at: number; tags: string[][]; content: string; sig: string } | undefined;
         // Raw WebSocket ingress: verify the signature before folding. A
         // hostile relay could otherwise inject forged disputes/selections
         // that the panel rendered with campaign names and thresholds.
         if (!ev || !verifyEvent(ev as never)) return;
-        if (ev.kind === COURT_KIND_DISPUTE) {
+        if (escalationKind !== null && ev.kind === escalationKind) {
+          setEscalationEvents((p) => (
+            p.some((x) => x.id === ev.id) || p.length >= MAX_LANE_EVENTS ? p : [...p, ev as LaneEvent]
+          ));
+        } else if (auditSigners.length > 0 && ev.kind === COURT_AUDIT_KIND) {
+          setAuditEvents((p) => (
+            p.some((x) => x.id === ev.id) || p.length >= MAX_AUDIT_ENTRIES ? p : [...p, ev as LaneEvent]
+          ));
+        } else if (ev.kind === COURT_KIND_DISPUTE) {
           const row = toRow(ev);
           if (row) setDisputes((p) => new Map(p).set(ev.id, row));
         } else if (ev.kind === BAO_COURT_VOTE_COMMIT_KIND || ev.kind === BAO_COURT_VOTE_REVEAL_KIND) {
@@ -262,20 +424,30 @@ export function CourtPanel(props: CourtPanelProps): React.ReactElement {
           }
         } else if (myPubkey && ev.kind === COURT_GIFT_WRAP_KIND) {
           const relayHost = (() => { try { return new URL(relayUrl).host; } catch { return relayUrl; } })();
+          // The wrap's created_at is the SENDER's clock (a gift wrap's
+          // timestamp is deliberately fuzzed by NIP-59). Show when THIS client
+          // observed it instead, and keep the sender time in the tooltip.
+          const observedAt = Math.floor(Date.now() / 1000);
           try {
-            inboxRef.current?.ingest(ev, relayHost, Math.floor(Date.now() / 1000));
+            inboxRef.current?.ingest(ev, relayHost, observedAt);
           } catch { /* malformed wrap - never rendered */ }
           setInbox((prev) => {
             if (prev.some((r) => r.wrapId === ev.id)) return prev;
             return [...prev, {
               wrapId: ev.id,
-              firstSeen: ev.created_at,
+              firstSeen: observedAt,
+              senderCreatedAt: ev.created_at,
               relays: [relayHost],
             }].slice(-50);
           });
         }
       };
-      ws.onclose = () => { if (!closed) schedule(); };
+      ws.onerror = () => {
+        // Reported only while the subscription is live: cleanup closes a
+        // CONNECTING socket, and that abort is not a relay failure.
+        if (!closed) setRelayState('error');
+      };
+      ws.onclose = () => { if (!closed) { setRelayState('error'); schedule(); } };
     };
     const schedule = () => {
       attempt = Math.min(attempt + 1, 6);
@@ -288,7 +460,7 @@ export function CourtPanel(props: CourtPanelProps): React.ReactElement {
       try { ws?.send(JSON.stringify(['CLOSE', 'court-s4'])); } catch { /* already closed */ }
       ws?.close();
     };
-  }, [relayUrl, myPubkey]);
+  }, [relayUrl, myPubkey, escalationKind, auditSigners]);
 
   // ── Candidacy publish (kind 39001) ──
   const joinCandidacy = async (d: DisputeRow) => {
@@ -324,7 +496,13 @@ export function CourtPanel(props: CourtPanelProps): React.ReactElement {
     try {
       const del = { kind: 5, created_at: nowSeconds(), tags: [['e', row.eventId]], content: 'retract juror candidacy' };
       const signed = await signEvent(del);
-      await sendToRelay(relayUrl, signed);
+      const ok = await sendToRelay(relayUrl, signed);
+      // A NIP-09 request the relay did not accept changes nothing: keep the
+      // row and say so, instead of claiming a retraction that never happened.
+      if (!ok) {
+        setError('Relay did not accept the retraction in time - the candidacy is still live.');
+        return;
+      }
       setCandidacies((p) => { const n = new Map(p); n.delete(row.eventId); return n; });
       setStatus('Candidacy retracted (NIP-09 deletion request published).');
     } catch (err) {
@@ -357,6 +535,25 @@ export function CourtPanel(props: CourtPanelProps): React.ReactElement {
   return (
     <div className="court-panel" data-testid="court-panel">
       <h2 className="dispute-status-head">⚖ ₿AO Court</h2>
+      <p style={{ margin: '0 0 0.5rem', fontSize: '0.75rem', color: 'var(--np-muted)' }} data-testid="court-legacy-note">
+        Legacy flat-bond preview. The live court uses per-round bonds, strict
+        confirmation and a signed audit chain. This console shows the ladder bond
+        schedule, observed case policy and audit-chain status, but only reads an
+        escalation lane when a host request kind is configured - and it never
+        publishes an escalation.
+      </p>
+
+      {escalationKind === null && (
+        <div
+          className="court-lane-line court-lane-muted"
+          data-testid="lane-not-configured"
+          style={{ marginBottom: '0.5rem' }}
+        >
+          Escalation lane: not configured for this build (no host request kind).
+          Nothing is observed here - this is not a claim that no escalation happened.
+        </div>
+      )}
+
       {!explainerSeen && (
         <div className="dispute-status-card" data-testid="court-explainer">
           <strong>What juror bonds are for.</strong> Jurors post a sat bond before
@@ -393,7 +590,38 @@ export function CourtPanel(props: CourtPanelProps): React.ReactElement {
             <div style={{ marginTop: '0.4rem' }} data-testid="bond-preview">
               {previewBond === null
                 ? <span style={{ color: 'var(--np-accent)' }}>invalid bond parameters</span>
-                : <>Bond required: <strong>{previewBond.toLocaleString('en-US')} sats</strong> (5% of volume, ×2^{round - 1}, floor 10k)</>}
+                : <>Legacy estimate: <strong>{previewBond.toLocaleString('en-US')} sats</strong> (5% of volume, ×2^{round - 1}, floor 10k)</>}
+            </div>
+            <div style={{ marginTop: '0.6rem' }} data-testid="ladder-bond-table">
+              <strong>Challenger ladder bond</strong>{' '}
+              <span style={{ color: 'var(--np-muted)' }}>
+                (paid by the party escalating a resolved round - a separate bond
+                from the juror bond above, never the same payment)
+              </span>
+              <table className="court-ladder-table">
+                <thead>
+                  <tr>
+                    <th>Round</th>
+                    <th>Bond to open (× b₀)</th>
+                    <th>Cumulative (× b₀)</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {ladderReference.rounds.map((r) => (
+                    <tr key={r.round}>
+                      <td>{r.round}</td>
+                      <td>{r.roundMultiple}×</td>
+                      <td>{r.cumulativeMultiple}×</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              <div style={{ color: 'var(--np-muted)' }}>
+                Multiples of the case challenge bond b₀: an escalation request
+                carries a bond txid and witness hashes, never an amount. Protocol
+                ceiling {ladderReference.rounds.length} rounds - a case may
+                declare a lower cap, and this console does not guess one.
+              </div>
             </div>
           </div>
         </div>
@@ -411,7 +639,19 @@ export function CourtPanel(props: CourtPanelProps): React.ReactElement {
             show test disputes
           </label>
         </div>
-        {visibleDisputes.length === 0 && <div className="dispute-status-phase">No live disputes on the relay.</div>}
+        {relayState === 'error' && (
+          <div className="dispute-status-phase" data-testid="court-relay-error" role="status">
+            Could not reach {relayUrl} - retrying. This is a fetch failure, not a
+            statement that no dispute exists.
+          </div>
+        )}
+        {visibleDisputes.length === 0 && relayState !== 'error' && (
+          <div className="dispute-status-phase">
+            {synced
+              ? 'No live disputes on the relay.'
+              : `Reading disputes from ${relayUrl}…`}
+          </div>
+        )}
         {hiddenTestCount > 0 && (
           <div className="dispute-status-phase" style={{ color: 'var(--np-muted)' }}>
             {hiddenTestCount} test dispute{hiddenTestCount === 1 ? '' : 's'} hidden during the testing phase.
@@ -428,6 +668,11 @@ export function CourtPanel(props: CourtPanelProps): React.ReactElement {
                   {transition}{transition && windowCopy ? ' · ' : ''}{windowCopy}
                 </div>
               )}
+              <LaneSummary
+                lane={laneFor(d)}
+                configured={escalationKind !== null}
+                rosterSize={thresholds.get(d.eventId) ?? null}
+              />
               <div style={{ marginTop: '0.3rem' }}>
                 <button type="button" className="dispute-btn" disabled={!signEvent || !previewBond}
                   title={`Dispute ${d.eventId.slice(0, 12)}…`}
@@ -443,7 +688,15 @@ export function CourtPanel(props: CourtPanelProps): React.ReactElement {
       {myPubkey && (
         <div className="dispute-status-card">
           <div className="dispute-status-head"><strong>My candidacies</strong></div>
-          {candidacies.size === 0 && <div className="dispute-status-phase">None yet.</div>}
+          {candidacies.size === 0 && (
+            <div className="dispute-status-phase">
+              {relayState === 'error'
+                ? 'Could not read your candidacies from the relay - retrying.'
+                : synced
+                  ? 'None yet.'
+                  : 'Reading your candidacies…'}
+            </div>
+          )}
           {[...candidacies.values()]
             .filter((c) => showTests || !isTestDispute(disputes.get(c.disputeId)?.escrowId))
             .sort((a, b) => b.createdAt - a.createdAt)
@@ -463,7 +716,15 @@ export function CourtPanel(props: CourtPanelProps): React.ReactElement {
 
       <div className="dispute-status-card">
         <div className="dispute-status-head"><strong>Juror voting</strong></div>
-        {visibleDisputes.length === 0 && <div className="dispute-status-phase">No disputes to vote on.</div>}
+        {visibleDisputes.length === 0 && (
+          <div className="dispute-status-phase">
+            {relayState === 'error'
+              ? 'Could not read disputes from the relay - retrying.'
+              : synced
+                ? 'No disputes to vote on.'
+                : 'Reading disputes…'}
+          </div>
+        )}
         {visibleDisputes.map((d) => (
           <VoteSection
             key={d.eventId}
@@ -472,7 +733,7 @@ export function CourtPanel(props: CourtPanelProps): React.ReactElement {
             events={voteEvents.get(d.eventId) ?? []}
             selected={voteDisputeId === d.eventId}
             onSelect={() => setVoteDisputeId(voteDisputeId === d.eventId ? null : d.eventId)}
-            threshold={thresholds.get(d.eventId) ?? 2}
+            threshold={thresholds.get(d.eventId) ?? null}
             roster={selectionByIdx.get(d.eventId) ?? null}
             jurorIdx={
               myPubkey
@@ -498,19 +759,312 @@ export function CourtPanel(props: CourtPanelProps): React.ReactElement {
         <div className="dispute-status-head"><strong>Court inbox</strong>
           {nip60Signer
             ? <button type="button" className="dispute-btn" onClick={() => void drainInbox()} data-testid="court-inbox-drain">Unwrap</button>
-            : <span title="Gift wraps are NIP-44 encrypted; this login method holds no NIP-44 keys">🔒 locked for this login method</span>}
+            : myPubkey
+              ? <span title="Gift wraps are NIP-44 encrypted; this login method holds no NIP-44 keys">🔒 locked for this login method</span>
+              : <span>Sign in to unwrap court messages</span>}
         </div>
-        {inbox.length === 0 && <div className="dispute-status-phase">No court summons or ceremony messages.</div>}
+        {!myPubkey ? (
+          <div className="dispute-status-phase">Sign in to read court messages.</div>
+        ) : !nip60Signer ? (
+          <div className="dispute-status-phase">
+            Encrypted court messages are locked for this login method - no
+            NIP-44 key is available, so nothing was read (not "no messages").
+          </div>
+        ) : relayState === 'error' ? (
+          <div className="dispute-status-phase" data-testid="court-inbox-relay-error" role="status">
+            Could not reach {relayUrl} for the court inbox - retrying. This is a
+            fetch failure, not a statement that no message exists.
+          </div>
+        ) : !synced ? (
+          <div className="dispute-status-phase">Reading the court inbox…</div>
+        ) : inbox.length === 0 ? (
+          <div className="dispute-status-phase">No court summons or ceremony messages.</div>
+        ) : null}
         {inbox.map((r) => (
-          <div key={r.wrapId} className="dispute-status-phase" data-testid={`inbox-row-${r.wrapId.slice(0, 8)}`}>
-            Court message · {new Date(r.firstSeen * 1000).toLocaleString()} · via {r.relays.join(', ')}
+          <div
+            key={r.wrapId}
+            className="dispute-status-phase"
+            data-testid={`inbox-row-${r.wrapId.slice(0, 8)}`}
+            title={`Sender timestamp ${new Date(r.senderCreatedAt * 1000).toLocaleString()}`}
+          >
+            Court message · observed {new Date(r.firstSeen * 1000).toLocaleString()} · via {r.relays.join(', ')}
             <button type="button" className="dispute-btn" onClick={() => ackWrap(r.wrapId)}>Ack</button>
           </div>
         ))}
       </div>
 
+      <AuditAnchorCard
+        anchor={anchor.view}
+        relay={anchor.relay}
+        network={network}
+        isLoading={anchor.isLoading}
+        isError={anchor.isError}
+      />
+      <AuditChainCard audit={audit} />
+
       {status && <div className="dispute-status-phase" role="status">{status}</div>}
       {error && <div className="dispute-status-phase" style={{ color: 'var(--np-accent)' }} role="alert">{error}</div>}
+    </div>
+  );
+}
+
+/**
+ * LaneSummary - the v0.18.1 escalation lane for one dispute.
+ *
+ * Read-only by design: this console verifies observed requests and shows the
+ * ladder arithmetic; it never publishes an escalation (that needs a bonded UTXO
+ * witness the fund surface does not produce). Policy the case has not declared
+ * reads "not declared" - never "legacy", which would be a claim the event stream
+ * has not made.
+ */
+function LaneSummary({ lane, configured, rosterSize }: {
+  lane: CaseLaneView;
+  configured: boolean;
+  rosterSize: number | null;
+}): React.ReactElement {
+  const strictCopy = lane.strict === true
+    ? 'strict (fresh per-round bond)'
+    : lane.strict === false
+      ? 'one bond funds the ladder'
+      : 'not declared';
+  const capCopy = lane.policy.maxLadderRounds === null
+    ? 'not declared'
+    : `${lane.policy.maxLadderRounds} rounds`;
+  const quorumCopy = lane.policy.confirmQuorum === null
+    ? 'not declared'
+    : String(lane.policy.confirmQuorum);
+  const supermajority = rosterSize !== null && rosterSize >= 3
+    ? confirmSupermajority(rosterSize)
+    : null;
+
+  return (
+    <div className="court-lane" data-testid="case-lane">
+      <div className="court-lane-line">
+        Ladder: {lane.latestRound > 0 ? `round ${lane.latestRound} opened` : 'no rounds opened'}
+        {' · '}Strict: {strictCopy}
+        {' · '}Cap: {capCopy}
+        {' · '}Quorum: {quorumCopy}
+        {supermajority !== null && (
+          <span style={{ color: 'var(--np-muted)' }}>
+            {' '}(roster {rosterSize}, supermajority {supermajority})
+          </span>
+        )}
+      </div>
+
+      {!configured && (
+        <div className="court-lane-line court-lane-muted">
+          Case policy is not declared for this build either - see the panel note above.
+        </div>
+      )}
+
+      {configured && lane.escalations.length === 0 && lane.concessions.length === 0 && lane.refusedCount === 0 && (
+        <div className="court-lane-line court-lane-muted">
+          No escalation requests observed for this case.
+        </div>
+      )}
+
+      {configured && lane.escalations.map((row) => (
+        <div
+          key={row.eventId}
+          className="court-lane-row"
+          data-testid={`escalation-row-${row.openedRound}`}
+          title={[
+            `request ${row.eventId}`,
+            `challenger ${row.challengerPubkey}`,
+            `request hash ${row.requestHash}`,
+            `membership bond ${row.bondProofHash}`,
+            row.roundBondProofHash ? `per-round bond ${row.roundBondProofHash}` : 'no per-round bond (legacy)',
+          ].join(' · ')}
+        >
+          round {row.openedRound} opened by the challenger
+          {' · '}{row.perRoundWitness === 'fresh' ? 'fresh per-round bond' : 'one bond funds the ladder'}
+          {' · '}{new Date(row.signedAtSec * 1000).toLocaleString()}
+        </div>
+      ))}
+
+      {configured && lane.concessions.map((row) => (
+        <div
+          key={row.eventId}
+          className="court-lane-row"
+          data-testid="concession-row"
+          title={`request ${row.eventId} · challenger ${row.challengerPubkey}`}
+        >
+          round {row.resolvedRound}: the challenger conceded (no further round)
+        </div>
+      ))}
+
+      {configured && lane.refusedCount > 0 && (
+        <div
+          className="court-lane-line court-lane-warn"
+          data-testid="lane-refusals"
+          title={lane.refusals.map((r) => `${r.eventId}: ${r.reason}`).join('\n')}
+        >
+          {lane.refusedCount} escalation event{lane.refusedCount === 1 ? '' : 's'} rejected
+          {' '}(signature, binding, case, or bond-witness rule)
+        </div>
+      )}
+    </div>
+  );
+}
+
+/**
+ * AuditAnchorCard - the RECEIPT the host actually publishes.
+ *
+ * The host keeps the authoritative kind-39009 chain in Postgres and does not
+ * publish it; it publishes a signed kind-31337 head anchor instead. A verified
+ * anchor proves "a pinned auditor signed (chain, N, H) for this network at T" -
+ * it does NOT prove the chain, its history, or any entry. The copy says so on
+ * every state, and only a fully-verified anchor gets the green badge.
+ */
+function AuditAnchorCard({
+  anchor,
+  relay,
+  network,
+  isLoading,
+  isError,
+}: {
+  anchor: CourtAuditAnchorView;
+  relay: string;
+  network: 'demo' | 'testnet';
+  isLoading: boolean;
+  isError: boolean;
+}): React.ReactElement {
+  const latest = anchor.latest;
+  const state = !anchor.configured
+    ? 'unconfigured'
+    : anchor.verified
+      ? 'ok'
+      : anchor.observedCount > 0
+        ? 'warn'
+        : 'empty';
+  const badge = !anchor.configured
+    ? 'not pinned'
+    : anchor.verified
+      ? 'head anchored'
+      : anchor.observedCount > 0
+        ? 'not verified'
+        : 'no anchor';
+  const primaryRejection = anchor.rejections[0]?.reason ?? null;
+  const anchoredTitle = latest
+    ? [
+      `chain ${latest.chainId}`,
+      `head ${latest.headHash}`,
+      `head timestamp ${new Date(latest.headTimestamp * 1000).toISOString()}`,
+      `anchored ${new Date(latest.anchoredAt * 1000).toISOString()}`,
+      `signer ${latest.signer}`,
+      `event ${latest.eventId}`,
+    ].join(' · ')
+    : undefined;
+
+  return (
+    <div className="dispute-status-card" data-testid="court-audit-anchor">
+      <div className="dispute-status-head">
+        <strong>Court audit head anchor</strong>
+        <span
+          className="court-audit-badge"
+          data-state={state}
+          data-network={network}
+          title={anchoredTitle}
+        >{badge}</span>
+      </div>
+
+      {!anchor.configured ? (
+        <div className="dispute-status-phase court-lane-muted" data-testid="anchor-not-pinned">
+          No auditor key pinned for this network.
+        </div>
+      ) : isError ? (
+        <div className="dispute-status-phase court-lane-muted" data-testid="anchor-error">
+          Could not reach {relay} for the Court head anchor. This is a fetch
+          failure - it is not a statement that no anchor exists.
+        </div>
+      ) : isLoading && anchor.observedCount === 0 ? (
+        <div className="dispute-status-phase court-lane-muted">Reading the Court head anchor…</div>
+      ) : anchor.verified && latest ? (
+        <>
+          <div className="dispute-status-phase" data-testid="anchor-verified">
+            Head anchored · seq {latest.sequence}
+          </div>
+          <div className="dispute-status-phase court-lane-muted" data-testid="anchor-receipt-note">
+            Receipt only - the host holds the full audit chain; it is not published.
+          </div>
+        </>
+      ) : anchor.observedCount > 0 ? (
+        <div className="dispute-status-phase" data-testid="anchor-unverified">
+          {primaryRejection === 'signer'
+            ? 'Anchor observed, signer not pinned.'
+            : `Head anchor observed but not verified (${(primaryRejection ?? 'unknown').replace(/_/g, ' ')}).`}
+          {' '}Nothing is claimed about the chain.
+        </div>
+      ) : (
+        <div className="dispute-status-phase" data-testid="anchor-none">
+          No {network} Court head anchors published on {relay}.
+        </div>
+      )}
+    </div>
+  );
+}
+
+/**
+ * AuditChainCard - an optional LOCAL copy of kind-39009 entries.
+ *
+ * The host's authoritative chain lives in Postgres and is NOT published. This
+ * card therefore never says "verified": at most it reports that entries were
+ * observed here and whether that local copy is internally consistent against the
+ * pinned signer. The published receipt is the head anchor above.
+ */
+function AuditChainCard({ audit }: { audit: AuditChainView }): React.ReactElement {
+  const badge = !audit.configured
+    ? 'not configured'
+    : audit.error !== null
+      ? 'local copy failed'
+      : 'not published';
+  return (
+    <div className="dispute-status-card" data-testid="court-audit">
+      <div className="dispute-status-head">
+        <strong>Court audit full chain</strong>
+        <span
+          className="court-audit-badge"
+          data-state={!audit.configured ? 'unconfigured' : audit.error !== null ? 'bad' : 'empty'}
+          title={audit.configured
+            ? `local copy${audit.chainId ? ` · chain ${audit.chainId}` : ''}${audit.head ? ` · highest #${audit.head.sequence}` : ''}`
+            : undefined}
+        >{badge}</span>
+      </div>
+      {!audit.configured ? (
+        <div className="dispute-status-phase court-lane-muted" data-testid="audit-not-configured">
+          Audit chain: not configured for this build (no pinned auditor key).
+          Nothing here is verified, and the absence of entries is not evidence.
+        </div>
+      ) : audit.error !== null ? (
+        <div className="dispute-status-phase" data-testid="audit-status">
+          Local copy FAILED verification ({audit.error})
+          {audit.length > 0 ? ` · ${audit.length} ${audit.length === 1 ? 'entry' : 'entries'}` : ''}
+          {' '}· the host's full chain is not published.
+        </div>
+      ) : audit.length === 0 ? (
+        <div className="dispute-status-phase" data-testid="audit-status">
+          No kind-39009 entries on this relay - the host holds the full chain and
+          publishes only head anchors (see above).
+        </div>
+      ) : (
+        <div className="dispute-status-phase" data-testid="audit-status">
+          <div>
+            {audit.length} {audit.length === 1 ? 'entry' : 'entries'} observed on this relay - a
+            local copy, not the host's authoritative chain.
+            {audit.head ? ` · highest #${audit.head.sequence}` : ''}
+            {audit.chainCount > 1 ? ` · ${audit.chainCount} chains observed` : ''}
+          </div>
+          {audit.actions.map((row) => (
+            <div
+              key={row.eventId}
+              className="court-audit-row"
+              title={`${row.eventId} · chain ${row.chainId} · ${new Date(row.timestamp * 1000).toISOString()}`}
+            >
+              #{row.sequence} {row.action} · {row.subject}
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 }
@@ -527,7 +1081,9 @@ function VoteSection(props: {
   events: CourtEvent[];
   selected: boolean;
   onSelect: () => void;
-  threshold: number;
+  /** Reveals needed to finalize. Null until a signed selection is observed -
+   *  a missing selection must not default to an invented quorum. */
+  threshold: number | null;
   /** Signed selection roster (lowercase pubkey → idx); null before selection. */
   roster: ReadonlyMap<string, number> | null;
   /** Roster index from the signed selection event (authoritative). */
@@ -556,9 +1112,12 @@ function VoteSection(props: {
   // Selection is authoritative; per-event commits are only a fallback for
   // rounds where the roster changed after selection.
   const myIdx = jurorIdx ?? (myPubkey ? myIdxFromEvents(events, myPubkey) : null);
+  // A threshold of 0 means "not observed", so foldVotes never declares the
+  // tally finalized on a quorum nobody published.
+  const knownThreshold = threshold ?? 0;
   const view: VoteView = React.useMemo(
-    () => foldVotes(dispute.eventId, events, { threshold, deadlineSeconds: deadline, now, ...(roster ? { roster } : {}) }),
-    [dispute.eventId, events, threshold, deadline, now, roster],
+    () => foldVotes(dispute.eventId, events, { threshold: knownThreshold, deadlineSeconds: deadline, now, ...(roster ? { roster } : {}) }),
+    [dispute.eventId, events, knownThreshold, deadline, now, roster],
   );
   const window = revealWindow(deadline, now);
   const myStored = loadCommit(dispute.eventId);
@@ -619,7 +1178,12 @@ function VoteSection(props: {
         <div style={{ paddingLeft: '0.75rem', borderLeft: '2px solid var(--np-rule, #d8d2c4)' }}>
           <div title={`filed by ${dispute.publisher}`}>opened by {myPubkey && dispute.publisher.toLowerCase() === myPubkey.toLowerCase() ? 'you' : 'the other party'} · {new Date(dispute.createdAt * 1000).toLocaleString()}</div>
           <div data-testid="vote-tally">
-            Tally: <strong>{view.tally.outcome || '-'}</strong> · reveals {view.revealsSoFar}/{view.threshold}{view.finalized ? ' - FINALIZED' : ''}
+            Tally: <strong>{view.tally.outcome || '-'}</strong> · reveals {view.revealsSoFar}/{threshold ?? '?'}{view.finalized ? ' - FINALIZED' : ''}
+            {threshold === null && (
+              <span title="No signed jury-selection event has been observed for this dispute; the reveal threshold is unknown.">
+                {' '}· threshold unknown (no jury selection observed)
+              </span>
+            )}
             {view.tally.invalidReveals.length > 0 && <span title="reveals whose hash disagrees with their commit"> · ⚠ {view.tally.invalidReveals.length} invalid</span>}
           </div>
           {view.rows.length > 0 && (

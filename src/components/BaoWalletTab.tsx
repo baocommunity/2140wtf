@@ -339,8 +339,13 @@ export function BaoWalletTab({ seedPhrase, user, relayUrls }: BaoWalletTabProps)
   const railBalance = (railId: WalletRailId): number =>
     getRailBalance(railId, apiBalances.data, cashuWallet.totalBalance);
 
+  // The headline is the COMBINED custodial total. It is only known when the
+  // bao.markets balance response succeeded - a local NIP-60 Cashu balance is a
+  // different, separate wallet and must never stand in for it (that read as
+  // "this is your whole balance" while the custodial funds were invisible).
   const apiTotal = apiBalances.data ? totalBaoApiBalance(apiBalances.data) : null;
-  const displayedTotal = apiTotal ?? cashuWallet.totalBalance;
+  const displayedTotal = apiTotal;
+  const localCashuOnly = !apiBalances.data;
 
   // Per-rail breakdown of the custodial total, so every sat in "held on
   // bao.markets" is accounted for (the total sums all 7 API rails).
@@ -379,8 +384,19 @@ export function BaoWalletTab({ seedPhrase, user, relayUrls }: BaoWalletTabProps)
           ) : (
             <>
               <div className='flex items-baseline gap-2'>
-                <span className='text-3xl font-bold'>{displayedTotal.toLocaleString()}</span>
-                <span className='text-muted-foreground'>testnet sats</span>
+                <span
+                  data-testid='wallet-combined-total'
+                  className='text-3xl font-bold tabular-nums'
+                >
+                  {displayedTotal !== null ? displayedTotal.toLocaleString() : '—'}
+                </span>
+                <span className='text-muted-foreground'>
+                  {displayedTotal !== null
+                    ? 'testnet sats'
+                    : apiBalances.isPending
+                      ? 'loading combined total…'
+                      : 'combined total unavailable'}
+                </span>
               </div>
               {apiTotal !== null && (
                 <p className='text-sm mt-2'>
@@ -396,9 +412,35 @@ export function BaoWalletTab({ seedPhrase, user, relayUrls }: BaoWalletTabProps)
               {apiBalances.isPending && (
                 <p className='text-xs text-muted-foreground mt-2'>Loading bao.markets balances…</p>
               )}
-              {apiBalances.isError && (
+              {apiBalances.isError && apiBalances.data && (
                 <p className='text-xs text-muted-foreground mt-2'>
-                  Couldn't fetch your bao.markets balances — {apiBalances.error instanceof Error ? apiBalances.error.message : 'unknown error'}. Tap refresh to retry.
+                  Couldn't refresh your bao.markets balances — {apiBalances.error instanceof Error ? apiBalances.error.message : 'unknown error'}.
+                  Showing the last known amounts.
+                </p>
+              )}
+              {apiBalances.isError && !apiBalances.data && (
+                <div className='mt-3 space-y-2 rounded-lg border border-dashed p-3'>
+                  <p className='text-xs text-muted-foreground'>
+                    bao.markets balance unavailable — {apiBalances.error instanceof Error ? apiBalances.error.message : 'unknown error'}.
+                    The combined total is unknown; it is not the local Cashu balance below.
+                  </p>
+                  <Button
+                    type='button'
+                    size='sm'
+                    variant='outline'
+                    aria-label='Retry bao.markets balances'
+                    onClick={() => void apiBalances.refetch()}
+                  >
+                    <RefreshCw className='size-3.5' /> Retry
+                  </Button>
+                </div>
+              )}
+              {localCashuOnly && (
+                <p data-testid='wallet-local-cashu' className='text-sm mt-2'>
+                  <span className='tabular-nums font-medium'>{cashuWallet.totalBalance.toLocaleString()}</span>{' '}
+                  <span className='text-muted-foreground'>
+                    local Cashu sats (NIP-60) — not part of the bao.markets combined total
+                  </span>
                 </p>
               )}
               <p className='text-xs text-muted-foreground mt-3 leading-relaxed'>
@@ -456,7 +498,12 @@ export function BaoWalletTab({ seedPhrase, user, relayUrls }: BaoWalletTabProps)
           )}
           {selectedRail === 'cashu' && <CashuPanel wallet={cashuWallet} signer={user.signer} onApiChanged={() => void apiBalances.refetch()} apiCashuBalance={apiBalances.data?.cashu ?? null} />}
           {['liquid', 'spark', 'ark', 'fedimint', 'l1'].includes(selectedRail) && (
-            <DemoPlaceholderPanel rail={selectedConfig} balance={railBalance(selectedRail)} />
+            <DemoPlaceholderPanel
+              rail={selectedConfig}
+              // null = the bao.markets balance response is unavailable. Never
+              // render that as "0 sats" — a failed fetch is not an empty rail.
+              balance={apiBalances.data ? railBalance(selectedRail) : null}
+            />
           )}
         </CardContent>
       </Card>
@@ -1127,13 +1174,20 @@ function CashuPanel({ wallet, signer, onApiChanged, apiCashuBalance }: { wallet:
   );
 }
 
-function DemoPlaceholderPanel({ rail, balance }: { rail: WalletRailConfig; balance: number }) {
+function DemoPlaceholderPanel({ rail, balance }: { rail: WalletRailConfig; balance: number | null }) {
   return (
     <div className='space-y-5'>
       <div className='flex items-baseline gap-2'>
-        <span className='text-3xl font-bold'>{balance}</span>
-        <span className='text-muted-foreground'>demo sats on bao.markets</span>
+        <span className='text-3xl font-bold'>{balance === null ? '—' : balance}</span>
+        <span className='text-muted-foreground'>
+          {balance === null ? 'balance unavailable' : 'demo sats on bao.markets'}
+        </span>
       </div>
+      {balance === null && (
+        <p className='text-xs text-muted-foreground'>
+          Couldn't read your bao.markets {rail.label} balance. Tap refresh to retry.
+        </p>
+      )}
 
       <Tabs defaultValue='receive' className='w-full'>
         <TabsList className='grid w-full grid-cols-2'>

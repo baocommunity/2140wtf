@@ -33,11 +33,13 @@ import { getAvatarShape } from '@/lib/avatarShape';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
 import { NoteCard } from '@/components/NoteCard';
+import { FailedReadState } from '@/components/FailedReadState';
 import { TabButton } from '@/components/TabButton';
 import { SubHeaderBar } from '@/components/SubHeaderBar';
 import { VerifiedNip05Text } from '@/components/Nip05Badge';
 import { AddMembersDialog } from '@/components/AddMembersDialog';
 import { ComposeBox } from '@/components/ComposeBox';
+import { CommentsReadError } from '@/components/CommentsReadError';
 import { FlatThreadedReplyList } from '@/components/ThreadedReplyList';
 import { ARC_OVERHANG_PX } from '@/components/ArcBackground';
 import { PostActionBar } from '@/components/PostActionBar';
@@ -91,6 +93,8 @@ export function PeopleListFeedTab({ pubkeys, tabKey }: { pubkeys: string[]; tabK
   const {
     data,
     isLoading,
+    isError,
+    refetch,
     fetchNextPage,
     hasNextPage,
     isFetchingNextPage,
@@ -104,6 +108,7 @@ export function PeopleListFeedTab({ pubkeys, tabKey }: { pubkeys: string[]; tabK
   }, [inView, hasNextPage, isFetchingNextPage, fetchNextPage]);
 
   // Flatten pages, dedupe, and apply mute / content-warning / reply filters.
+  const relayReachable = data?.pages.some((page) => page.relayReachable);
   const feedItems = useMemo(() => {
     if (!data?.pages) return [];
     const seen = new Set<string>();
@@ -153,6 +158,14 @@ export function PeopleListFeedTab({ pubkeys, tabKey }: { pubkeys: string[]; tabK
   }
 
   if (feedItems.length === 0) {
+    if (isError || relayReachable === false) {
+      return (
+        <FailedReadState
+          message="Couldn't load posts from list members."
+          onRetry={() => { void refetch(); }}
+        />
+      );
+    }
     return (
       <div className="py-16 text-center text-muted-foreground text-sm">
         No posts from list members yet.
@@ -242,10 +255,14 @@ function PeopleListCommentsTab({
   event,
   orderedReplies,
   commentsLoading,
+  commentsError,
+  onRetry,
 }: {
   event: NostrEvent;
   orderedReplies: Array<{ reply: NostrEvent; firstSubReply?: NostrEvent }>;
   commentsLoading: boolean;
+  commentsError: boolean;
+  onRetry: () => void;
 }) {
   return (
     <div>
@@ -254,6 +271,8 @@ function PeopleListCommentsTab({
         <CommentsSkeleton />
       ) : orderedReplies.length > 0 ? (
         <FlatThreadedReplyList replies={orderedReplies} />
+      ) : commentsError ? (
+        <CommentsReadError onRetry={onRetry} />
       ) : (
         <div className="py-16 flex flex-col items-center gap-3 text-center px-8">
           <MessageCircle className="size-8 text-muted-foreground/30" />
@@ -336,7 +355,12 @@ export function PeopleListDetailContent({ event }: { event: NostrEvent }) {
 
   // Comments (NIP-22 kind 1111, indexed by #A for replaceable / addressable roots)
   const { muteItems } = useMuteList();
-  const { data: commentsData, isLoading: commentsLoading } = useComments(event, 500);
+  const {
+    data: commentsData,
+    isLoading: commentsLoading,
+    isError: commentsError,
+    refetch: refetchComments,
+  } = useComments(event, 500);
   const orderedReplies = useMemo(() => {
     const topLevel = commentsData?.topLevelComments ?? [];
     const filtered = muteItems.length > 0
@@ -578,6 +602,8 @@ export function PeopleListDetailContent({ event }: { event: NostrEvent }) {
           event={event}
           orderedReplies={orderedReplies}
           commentsLoading={commentsLoading}
+          commentsError={commentsError}
+          onRetry={() => void refetchComments()}
         />
       )}
 

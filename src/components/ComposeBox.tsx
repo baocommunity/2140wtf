@@ -35,11 +35,12 @@ import { useToast } from '@/hooks/useToast';
 import { ToastAction } from '@/components/ui/toast';
 import { tryNeventEncode } from '@/lib/safeNip19';
 import { useAppContext } from '@/hooks/useAppContext';
-import type { EventStats } from '@/hooks/useTrending';
+import { bumpNip85Counter, nip85StatsKey } from '@/hooks/useNip85Stats';
 import { cn } from '@/lib/utils';
 import { canZap } from '@/lib/canZap';
 import { notificationSuccess } from '@/lib/haptics';
 import { extractVideoUrls, extractAudioUrls, IMETA_MEDIA_URL_REGEX, IMETA_MEDIA_URL_TEST_REGEX, mimeFromExt } from '@/lib/mediaUrls';
+import { attachmentsOutsideBody, removeMediaUrlFromContent } from '@/lib/composerMedia';
 
 /** Lazy-loaded EmojiPicker — keeps emoji-mart + its data out of the main bundle. */
 const LazyEmojiPicker = lazy(() => import('@/components/EmojiPicker').then(m => ({ default: m.EmojiPicker })));
@@ -50,6 +51,7 @@ import { formatTime } from '@/lib/formatTime';
 import { APP_SEARCH_RELAY } from '@/lib/appRelays';
 import { rebroadcastEvent } from '@/lib/rebroadcastEvent';
 import { resizeImage } from '@/lib/resizeImage';
+import { isVideoFile } from '@/lib/videoPoster';
 import { extractHashtags } from '@/lib/hashtag';
 import { parseAddr } from '@/lib/parseAddr';
 import { describeError } from '@/lib/errorCodes';
@@ -181,6 +183,112 @@ function CharRing({ count, max }: { count: number; max: number }) {
   );
 }
 
+type ComposerAttachmentKind = 'image' | 'video' | 'audio' | 'file';
+
+interface ComposerAttachment {
+  id: string;
+  objectUrl: string;
+  mime: string;
+  kind: ComposerAttachmentKind;
+  remoteUrl?: string;
+  status: 'uploading' | 'ready' | 'error';
+}
+
+/** Restore the NIP-94 tags saved beside a draft, but only for URLs still in it. */
+function readDraftAttachmentTags(draftKey: string, content: string): Map<string, string[][]> {
+  const map = new Map<string, string[][]>();
+  if (!content.trim()) return map;
+  try {
+    const raw = localStorage.getItem(`${draftKey}:attachments`);
+    if (!raw) return map;
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return map;
+    for (const entry of parsed) {
+      if (!Array.isArray(entry) || entry.length !== 2) continue;
+      const [url, tags] = entry;
+      if (typeof url !== 'string' || !content.includes(url)) continue;
+      if (!Array.isArray(tags)) continue;
+      const clean = tags.filter(
+        (tag): tag is string[] => Array.isArray(tag) && tag.every((part) => typeof part === 'string'),
+      );
+      if (clean.length > 0) map.set(url, clean);
+    }
+  } catch {
+    // Corrupt or unavailable storage: start without attachment metadata.
+  }
+  return map;
+}
+
+function composerAttachmentKind(file: File): ComposerAttachmentKind {
+  if (file.type.startsWith('image/')) return 'image';
+  // MIME wins: `.webm` can be audio, and `isVideoFile` matches by extension.
+  if (file.type.startsWith('audio/')) return 'audio';
+  if (file.type.startsWith('video/') || isVideoFile(file)) return 'video';
+  return 'file';
+}
+
+/** Local, playable preview of a file the user attached. Uses a blob URL so the
+ *  video is visible and can be played before (and while) the Blossom upload
+ *  finishes — the compose Preview tab's remote player cannot do that. */
+function ComposerAttachmentPreview({
+  attachment,
+  onRemove,
+}: {
+  attachment: ComposerAttachment;
+  onRemove: () => void;
+}) {
+  return (
+    <div className="relative mt-3">
+      {attachment.kind === 'video' && (
+        <video
+          src={attachment.objectUrl}
+          controls
+          playsInline
+          preload="metadata"
+          className="w-full max-h-[360px] rounded-2xl border border-border bg-black"
+        />
+      )}
+      {attachment.kind === 'image' && (
+        <img
+          src={attachment.objectUrl}
+          alt=""
+          className="w-full max-h-[360px] object-contain rounded-2xl border border-border bg-secondary/30"
+        />
+      )}
+      {attachment.kind === 'audio' && (
+        <div className="rounded-2xl border border-border bg-secondary/30 p-3">
+          <audio src={attachment.objectUrl} controls className="w-full" />
+        </div>
+      )}
+      {attachment.kind === 'file' && (
+        <div className="flex items-center gap-2 rounded-2xl border border-border bg-secondary/30 p-3 text-sm text-muted-foreground">
+          <Paperclip className="size-4 shrink-0" />
+          <span className="truncate">{attachment.mime || 'file'}</span>
+        </div>
+      )}
+      {attachment.status === 'uploading' && (
+        <span className="absolute top-2 left-2 inline-flex items-center gap-1 text-[11px] font-medium bg-black/70 text-white px-2 py-0.5 rounded-full pointer-events-none">
+          <Loader2 className="size-3 animate-spin" />
+          Uploading
+        </span>
+      )}
+      {attachment.status === 'error' && (
+        <span className="absolute top-2 left-2 text-[11px] font-medium bg-destructive text-destructive-foreground px-2 py-0.5 rounded-full pointer-events-none">
+          Upload failed
+        </span>
+      )}
+      <button
+        type="button"
+        aria-label="Remove attachment"
+        onClick={onRemove}
+        className="absolute top-2 right-2 p-1 rounded-full bg-black/70 text-white hover:bg-black/90 transition-colors"
+      >
+        <X className="size-3.5" />
+      </button>
+    </div>
+  );
+}
+
 
 export function ComposeBox({ 
   onSuccess, 
@@ -210,6 +318,7 @@ export function ComposeBox({
   const queryClient = useQueryClient();
   const { toast } = useToast();
   const { config } = useAppContext();
+  const statsPubkey = config.nip85StatsPubkey;
   const { isEnabled } = usePublishPreferences();
   const imageQuality = config.imageQuality;
   const isMobile = useIsMobile();
@@ -253,7 +362,15 @@ export function ComposeBox({
   const [zapMax, setZapMax] = useState('');
   const [removedEmbeds, setRemovedEmbeds] = useState<Set<string>>(new Set());
   /** Maps uploaded file URLs to their NIP-94 tags (grouped per upload). */
-  const [uploadedFileGroups, setUploadedFileGroups] = useState<Map<string, string[][]>>(new Map());
+  const [uploadedFileGroups, setUploadedFileGroups] = useState<Map<string, string[][]>>(() =>
+    initialContent ? new Map() : readDraftAttachmentTags(draftKey, content),
+  );
+  const [composerAttachments, setComposerAttachments] = useState<ComposerAttachment[]>([]);
+  const composerAttachmentsRef = useRef<ComposerAttachment[]>([]);
+  composerAttachmentsRef.current = composerAttachments;
+  /** Bumped on reset so an in-flight upload cannot write into the next draft. */
+  const composeGenerationRef = useRef(0);
+  const hasUploadingAttachments = composerAttachments.some((a) => a.status === 'uploading');
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const { insertAtCursor, insertEmoji: insertEmojiAtCursor } = useInsertText(textareaRef, content, setContent);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -263,6 +380,7 @@ export function ComposeBox({
   const [isPublishingVoice, setIsPublishingVoice] = useState(false);
 
   const resetComposeState = useCallback(() => {
+    composeGenerationRef.current += 1;
     setContent('');
     setCwEnabled(false);
     setCwText('');
@@ -279,8 +397,15 @@ export function ComposeBox({
     setZapMax('');
     setRemovedEmbeds(new Set());
     setUploadedFileGroups(new Map());
+    for (const att of composerAttachmentsRef.current) {
+      URL.revokeObjectURL(att.objectUrl);
+    }
+    setComposerAttachments([]);
     // Clear the auto-saved draft
-    try { localStorage.removeItem(draftKey); } catch { /* ignore */ }
+    try {
+      localStorage.removeItem(draftKey);
+      localStorage.removeItem(`${draftKey}:attachments`);
+    } catch { /* ignore */ }
   }, [initialMode, draftKey]);
 
   // Use controlled preview mode if provided, otherwise use internal state
@@ -305,7 +430,9 @@ export function ComposeBox({
     el.style.height = `${el.scrollHeight}px`;
   }, [content, previewMode]);
 
-  // Auto-save draft content to localStorage (debounced to avoid thrashing)
+  // Auto-save draft content + attachment metadata (debounced to avoid thrashing).
+  // The tags carry the poster/dim/blurhash that make a restored draft render
+  // instead of coming back as a black video box.
   useEffect(() => {
     if (initialContent) return; // Don't auto-save when content was pre-filled
     const timer = setTimeout(() => {
@@ -315,12 +442,28 @@ export function ComposeBox({
         } else {
           localStorage.removeItem(draftKey);
         }
+        const attachmentsKey = `${draftKey}:attachments`;
+        const entries = [...uploadedFileGroups].filter(([url]) => content.includes(url));
+        if (entries.length > 0) {
+          localStorage.setItem(attachmentsKey, JSON.stringify(entries));
+        } else {
+          localStorage.removeItem(attachmentsKey);
+        }
       } catch {
         // localStorage might be full or unavailable
       }
     }, 300);
     return () => clearTimeout(timer);
-  }, [content, draftKey, initialContent]);
+  }, [content, draftKey, initialContent, uploadedFileGroups]);
+
+  // Revoke blob URLs if the composer unmounts with attachments still in memory.
+  useEffect(() => {
+    return () => {
+      for (const att of composerAttachmentsRef.current) {
+        URL.revokeObjectURL(att.objectUrl);
+      }
+    };
+  }, []);
 
   // On mobile, blur the textarea when the picker opens to dismiss the keyboard.
   const pickerWasOpen = useRef(false);
@@ -479,6 +622,11 @@ export function ComposeBox({
     return visibleEmbeds.length > 0 || hasPreviewImages || previewVideos.length > 0 || previewAudios.length > 0 || hasMentions || hasCustomEmojis;
   }, [visibleEmbeds, hasPreviewImages, previewVideos, previewAudios, hasMentions, hasCustomEmojis]);
 
+  // A controlled preview (reply modal) can be true while the draft is empty.
+  // Falling back to the editor prevents a stuck modal with no textarea and no
+  // Edit toggle.
+  const showPreview = previewMode && hasPreviewableContent;
+
   // Notify parent of previewable content changes
   useEffect(() => {
     if (onHasPreviewableContentChange) {
@@ -566,6 +714,15 @@ export function ComposeBox({
   const handleInsertShortcodeEmoji = insertAtCursor;
 
   const handleFileUpload = useCallback(async (file: File) => {
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const objectUrl = URL.createObjectURL(file);
+    const generation = composeGenerationRef.current;
+    setComposerAttachments((prev) => [
+      ...prev,
+      { id, objectUrl, mime: file.type, kind: composerAttachmentKind(file), status: 'uploading' },
+    ]);
+    expand();
+
     try {
       const isImage = file.type.startsWith('image/');
 
@@ -591,6 +748,13 @@ export function ComposeBox({
       const tags = await uploadFile(uploadableFile);
       const [[, url]] = tags;
 
+      // The composer was reset (published or cleared) while this upload was
+      // in flight. Never write the URL into the next draft.
+      if (composeGenerationRef.current !== generation) {
+        URL.revokeObjectURL(objectUrl);
+        return;
+      }
+
       // Compute dim + blurhash and inject into NIP-94 tags.
       // Skip any the server already provided (Nostrify passes "dim" through).
       if (isImage) {
@@ -606,10 +770,18 @@ export function ComposeBox({
       // Store the full NIP-94 tags for later use in imeta
       setUploadedFileGroups((prev) => new Map(prev).set(url, tags));
       setContent((prev) => (prev ? prev + '\n' + url : url));
-
-      expand();
+      setComposerAttachments((prev) =>
+        prev.map((att) => (att.id === id ? { ...att, remoteUrl: url, status: 'ready' } : att)),
+      );
     } catch (error) {
       console.error('Upload failed:', error);
+      if (composeGenerationRef.current !== generation) {
+        URL.revokeObjectURL(objectUrl);
+        return;
+      }
+      setComposerAttachments((prev) =>
+        prev.map((att) => (att.id === id ? { ...att, status: 'error' } : att)),
+      );
       const { message, code } = describeError(error);
       toast({
         title: 'Upload failed',
@@ -619,21 +791,41 @@ export function ComposeBox({
     }
   }, [uploadFile, expand, toast, imageQuality]);
 
+  const removeComposerAttachment = useCallback((id: string) => {
+    const target = composerAttachmentsRef.current.find((att) => att.id === id);
+    if (target) {
+      URL.revokeObjectURL(target.objectUrl);
+      if (target.remoteUrl) {
+        const remoteUrl = target.remoteUrl;
+        setUploadedFileGroups((groups) => {
+          const next = new Map(groups);
+          next.delete(remoteUrl);
+          return next;
+        });
+        setContent((content) => removeMediaUrlFromContent(content, remoteUrl));
+      }
+    }
+    setComposerAttachments((prev) => prev.filter((att) => att.id !== id));
+  }, []);
+
   const handlePaste = useCallback(async (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
     const items = e.clipboardData?.items;
     if (!items) return;
 
-    // Check for image files in clipboard
+    // Upload every pasted image, in clipboard order. The old loop broke after
+    // the first match, silently dropping the rest.
+    const files: File[] = [];
     for (let i = 0; i < items.length; i++) {
       const item = items[i];
-      if (item.type.startsWith('image/')) {
-        e.preventDefault(); // Prevent default paste behavior for images
-        const file = item.getAsFile();
-        if (file) {
-          await handleFileUpload(file);
-        }
-        break;
-      }
+      if (!item.type.startsWith('image/')) continue;
+      const file = item.getAsFile();
+      if (file) files.push(file);
+    }
+    if (files.length === 0) return;
+
+    e.preventDefault(); // Prevent default paste behavior for images
+    for (const file of files) {
+      await handleFileUpload(file);
     }
   }, [handleFileUpload]);
 
@@ -781,6 +973,13 @@ export function ComposeBox({
 
   const handleSubmit = async () => {
     if (!content.trim() || !user || charCount > MAX_CHARS) return;
+    if (hasUploadingAttachments) {
+      toast({
+        title: 'Upload still in progress',
+        description: 'Wait for the attachment to finish uploading before posting.',
+      });
+      return;
+    }
     if (!isEnabled('notes')) {
       toast({
         title: 'Notes publishing disabled',
@@ -1001,8 +1200,11 @@ export function ComposeBox({
       }
       // Optimistically bump the reply count on the parent event
       if (replyTo && !isExternalRoot(replyTo)) {
-        queryClient.setQueryData<EventStats>(['event-stats', replyTo.id], (prev) =>
-          prev ? { ...prev, replies: prev.replies + 1 } : prev,
+        bumpNip85Counter(
+          queryClient,
+          nip85StatsKey(replyTo.id, statsPubkey, replyTo),
+          'commentCount',
+          1,
         );
       }
       queryClient.invalidateQueries({ queryKey: ['feed'] });
@@ -1020,7 +1222,7 @@ export function ComposeBox({
         }
       }
       if (quotedEvent) {
-        queryClient.invalidateQueries({ queryKey: ['event-stats', quotedEvent.id] });
+        queryClient.invalidateQueries({ queryKey: nip85StatsKey(quotedEvent.id, statsPubkey, quotedEvent) });
         queryClient.invalidateQueries({ queryKey: ['event-interactions', quotedEvent.id] });
       }
       notificationSuccess();
@@ -1170,7 +1372,7 @@ export function ComposeBox({
               onClick={() => setInternalPreviewMode(false)}
               className={cn(
                 "px-3.5 py-1.5 text-xs font-medium rounded-md transition-all",
-                !previewMode 
+                !showPreview 
                   ? "bg-background text-foreground shadow-sm" 
                   : "text-muted-foreground hover:text-foreground"
               )}
@@ -1181,7 +1383,7 @@ export function ComposeBox({
               onClick={() => setInternalPreviewMode(true)}
               className={cn(
                 "px-3.5 py-1.5 text-xs font-medium rounded-md transition-all",
-                previewMode 
+                showPreview 
                   ? "bg-background text-foreground shadow-sm" 
                   : "text-muted-foreground hover:text-foreground"
               )}
@@ -1211,7 +1413,7 @@ export function ComposeBox({
         <div className={cn("flex-1 min-w-0", forceExpanded && "flex flex-col min-h-0")}>
           {/* Scrollable content area (textarea, poll, CW, quoted event) */}
           <div className={cn(forceExpanded && "flex-1 min-h-0 overflow-y-auto")}>
-          {!previewMode ? (
+          {!showPreview ? (
           /* ── Edit mode — Textarea ────────────────────────────── */
           <div className="relative">
             <textarea
@@ -1253,12 +1455,33 @@ export function ComposeBox({
         ) : (
           /* Preview mode - Show how post will look */
           mockEvent && (
-            <div className="pt-2.5 pb-2 min-h-[100px] overflow-hidden">
-              <div className="text-lg opacity-85 [&_img]:max-w-full [&_img]:h-auto">
+            <div className="pt-2.5 pb-2 min-h-[100px]">
+              <div className="text-lg opacity-85">
+                {/* Media renders inline at its position in the body. Uploaded
+                    files are inserted as URLs, so this is what makes a video
+                    URL above the text preview above it. */}
                 <NoteContent event={mockEvent} className="text-foreground" />
               </div>
             </div>
           )
+        )}
+
+        {composerAttachments.length > 0 && (
+          <div>
+            {(showPreview
+              // Ready media is rendered inline by NoteContent at the URL's
+              // position. Only attachments not represented in the body (still
+              // uploading, failed, or URL removed) need a standalone preview.
+              ? attachmentsOutsideBody(content, composerAttachments)
+              : composerAttachments
+            ).map((att) => (
+              <ComposerAttachmentPreview
+                key={att.id}
+                attachment={att}
+                onRemove={() => removeComposerAttachment(att.id)}
+              />
+            ))}
+          </div>
         )}
 
         {/* Poll options + settings — shown below the normal textarea/preview */}
@@ -1680,11 +1903,11 @@ export function ComposeBox({
                 ) : (
                   <Button
                     onClick={handleSubmit}
-                    disabled={!content.trim() || isPending || isCommentPending || !user || charCount > MAX_CHARS}
+                    disabled={!content.trim() || isPending || isCommentPending || !user || charCount > MAX_CHARS || hasUploadingAttachments}
                     className="rounded-full px-5 font-bold"
                     size="sm"
                   >
-                    {isPending || isCommentPending ? 'Posting...' : 'Post!'}
+                    {isPending || isCommentPending ? 'Posting...' : hasUploadingAttachments ? 'Uploading…' : 'Post!'}
                   </Button>
                 )}
               </div>

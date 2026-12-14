@@ -2,10 +2,11 @@ import { useMemo } from 'react';
 import { useNostr } from '@nostrify/react';
 import { useQuery, useInfiniteQuery } from '@tanstack/react-query';
 import type { NostrEvent } from '@nostrify/nostrify';
-import { useNip85EventStats, useNip85AddrStats } from '@/hooks/useNip85Stats';
+import { useNip85EventStats, useNip85AddrStats, getNip85Addr } from '@/hooks/useNip85Stats';
 import { type ResolvedEmoji } from '@/lib/customEmoji';
 import { APP_SEARCH_RELAYS } from '@/lib/appRelays';
 import { isMastodonBridgeEvent, shouldHideFeedEvent } from '@/lib/feedUtils';
+import { queryWithReachability, type RelayReadResult } from '@/lib/relayQuery';
 import { useAppContext } from '@/hooks/useAppContext';
 
 export interface TrendingTag {
@@ -20,6 +21,8 @@ export interface TrendingTagsResult {
   tags: TrendingTag[];
   /** created_at of the label event, used to align sparkline day boundaries. */
   labelCreatedAt: number;
+  /** False when the label read timed out before any relay answered. */
+  relayReachable: boolean;
 }
 
 /** Promotional altcoin tags that are not useful trends for this Bitcoin client. */
@@ -61,24 +64,31 @@ export function useTrendingTags(enabled = true) {
   const { config } = useAppContext();
   const statsPubkey = config.nip85StatsPubkey;
 
-  return useQuery<TrendingTagsResult>({
+  const query = useQuery<TrendingTagsResult>({
     queryKey: ['trending-tags', statsPubkey],
     queryFn: async ({ signal }) => {
-      if (!statsPubkey) return { tags: [], labelCreatedAt: 0 };
+      if (!statsPubkey) return { tags: [], labelCreatedAt: 0, relayReachable: true };
 
       const appRelays = nostr.group(APP_SEARCH_RELAYS);
-      const events = await appRelays.query(
-        [{
-          kinds: [1985],
-          authors: [statsPubkey],
-          '#L': ['pub.ditto.trends'],
-          '#l': ['#t'],
-          limit: 1,
-        }],
-        { signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]) },
+      const read = await queryWithReachability(
+        (readSignal) => appRelays.query(
+          [{
+            kinds: [1985],
+            authors: [statsPubkey],
+            '#L': ['pub.ditto.trends'],
+            '#l': ['#t'],
+            limit: 1,
+          }],
+          { signal: readSignal },
+        ),
+        signal,
+        10_000,
       );
+      const events = read.data;
 
-      if (events.length === 0) return { tags: [], labelCreatedAt: 0 };
+      if (events.length === 0) {
+        return { tags: [], labelCreatedAt: 0, relayReachable: read.relayReachable };
+      }
 
       // The label event contains `t` tags for each trending hashtag.
       // Tag format: ['t', hashtag, '', accounts, uses]
@@ -92,11 +102,18 @@ export function useTrendingTags(enabled = true) {
           uses: parseInt(rawUses || '0', 10),
         }))),
         labelCreatedAt: events[0].created_at,
+        relayReachable: read.relayReachable,
       };
     },
     enabled: enabled && !!statsPubkey,
     staleTime: 5 * 60 * 1000,
   });
+
+  return {
+    ...query,
+    /** False when the label read timed out before any relay answered. */
+    relayReachable: query.data?.relayReachable ?? true,
+  };
 }
 
 /**
@@ -161,22 +178,43 @@ export type SortMode = 'hot' | 'rising' | 'controversial';
 export function useSortedPosts(sort: SortMode, limit = 5, enabled = true) {
   const { nostr } = useNostr();
 
-  return useQuery<NostrEvent[]>({
+  const query = useQuery<RelayReadResult<NostrEvent>>({
     queryKey: ['sorted-posts', sort, limit],
     queryFn: async ({ signal }) => {
       const appRelays = nostr.group(APP_SEARCH_RELAYS);
-      const events = await appRelays.query(
-        [{ kinds: [1], search: `sort:${sort} protocol:nostr`, limit }],
-        { signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]) },
+      const read = await queryWithReachability(
+        (readSignal) => appRelays.query(
+          [{ kinds: [1], search: `sort:${sort} protocol:nostr`, limit }],
+          { signal: readSignal },
+        ),
+        signal,
+        10_000,
       );
-      return uniqueTrendEvents(events).filter((event) => !isMastodonBridgeEvent(event) && !shouldHideFeedEvent(event) && !isBlockedTrendEvent(event));
+      return {
+        data: uniqueTrendEvents(read.data).filter((event) => !isMastodonBridgeEvent(event) && !shouldHideFeedEvent(event) && !isBlockedTrendEvent(event)),
+        relayReachable: read.relayReachable,
+      };
     },
     enabled,
     staleTime: 5 * 60 * 1000,
   });
+
+  return {
+    ...query,
+    data: query.data?.data,
+    /** False when the read timed out before any relay answered. */
+    relayReachable: query.data?.relayReachable ?? true,
+  };
 }
 
 const SORTED_PAGE_SIZE = 20;
+
+/** One page of the sorted trends feed, with its reachability flag. */
+export interface SortedFeedPage {
+  events: NostrEvent[];
+  /** False when the page's read timed out before any relay answered. */
+  relayReachable: boolean;
+}
 
 /**
  * Fetches sorted posts with infinite scroll pagination.
@@ -186,7 +224,7 @@ const SORTED_PAGE_SIZE = 20;
 export function useInfiniteSortedPosts(sort: SortMode, enabled = true) {
   const { nostr } = useNostr();
 
-  return useInfiniteQuery<NostrEvent[], Error>({
+  return useInfiniteQuery<SortedFeedPage, Error>({
     queryKey: ['infinite-sorted-posts', sort],
     queryFn: async ({ pageParam, signal }) => {
       const appRelays = nostr.group(APP_SEARCH_RELAYS);
@@ -199,15 +237,22 @@ export function useInfiniteSortedPosts(sort: SortMode, enabled = true) {
         filter.until = pageParam;
       }
 
-      const events = await appRelays.query(
-        [filter as { kinds: number[]; search: string; limit: number; until?: number }],
-        { signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]) },
+      const read = await queryWithReachability(
+        (readSignal) => appRelays.query(
+          [filter as { kinds: number[]; search: string; limit: number; until?: number }],
+          { signal: readSignal },
+        ),
+        signal,
+        10_000,
       );
-      return events.filter((event) => !isMastodonBridgeEvent(event) && !shouldHideFeedEvent(event) && !isBlockedTrendEvent(event));
+      return {
+        events: read.data.filter((event) => !isMastodonBridgeEvent(event) && !shouldHideFeedEvent(event) && !isBlockedTrendEvent(event)),
+        relayReachable: read.relayReachable,
+      };
     },
     getNextPageParam: (lastPage) => {
-      if (lastPage.length === 0) return undefined;
-      const oldest = lastPage[lastPage.length - 1].created_at;
+      if (lastPage.events.length === 0) return undefined;
+      const oldest = lastPage.events[lastPage.events.length - 1].created_at;
       return oldest - 1;
     },
     initialPageParam: undefined as number | undefined,
@@ -216,6 +261,16 @@ export function useInfiniteSortedPosts(sort: SortMode, enabled = true) {
     gcTime: 30 * 60 * 1000,
     placeholderData: (prev) => prev,
   });
+}
+
+/**
+ * One page of the hot feed. `relayReachable` is false when the page's read hit
+ * its deadline before any relay answered — callers must not render that as a
+ * genuine "nothing here" result.
+ */
+export interface HotFeedPage {
+  events: NostrEvent[];
+  relayReachable: boolean;
 }
 
 /**
@@ -234,7 +289,7 @@ export function useInfiniteHotFeed(
   const { nostr } = useNostr();
   const extraKey = extraFilters ? JSON.stringify(extraFilters) : '';
 
-  return useInfiniteQuery<NostrEvent[], Error>({
+  return useInfiniteQuery<HotFeedPage, Error>({
     queryKey: ['infinite-hot-feed', kinds.join(','), limit, extraKey],
     queryFn: async ({ pageParam, signal }) => {
       const appRelays = nostr.group(APP_SEARCH_RELAYS);
@@ -255,15 +310,23 @@ export function useInfiniteHotFeed(
         }
       }
 
-      const events = await appRelays.query(
-        filters as { kinds: number[]; search: string; limit: number; until?: number }[],
-        { signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]) },
+      const read = await queryWithReachability(
+        (readSignal) =>
+          appRelays.query(
+            filters as { kinds: number[]; search: string; limit: number; until?: number }[],
+            { signal: readSignal },
+          ),
+        signal,
+        10_000,
       );
-      return events.filter((event) => !isMastodonBridgeEvent(event) && !shouldHideFeedEvent(event));
+      return {
+        events: read.data.filter((event) => !isMastodonBridgeEvent(event) && !shouldHideFeedEvent(event)),
+        relayReachable: read.relayReachable,
+      };
     },
     getNextPageParam: (lastPage) => {
-      if (lastPage.length === 0) return undefined;
-      return lastPage[lastPage.length - 1].created_at - 1;
+      if (lastPage.events.length === 0) return undefined;
+      return lastPage.events[lastPage.events.length - 1].created_at - 1;
     },
     initialPageParam: undefined as number | undefined,
     enabled,
@@ -304,18 +367,6 @@ export interface EventStats {
 
 const EMPTY_STATS: EventStats = { replies: 0, reposts: 0, quotes: 0, reactions: 0, zapAmount: 0, zapCount: 0, reactionEmojis: [] };
 
-/** Check whether a kind falls in an addressable range (NIP-33 kinds 30000-39999). */
-function isAddressableKind(kind: number): boolean {
-  return kind >= 30000 && kind < 40000;
-}
-
-/** Compute the NIP-33 `a`-tag coordinate string for an addressable event. */
-function getAddrString(event: NostrEvent): string | undefined {
-  if (!isAddressableKind(event.kind)) return undefined;
-  const dTag = event.tags.find(([n]) => n === 'd')?.[1] ?? '';
-  return `${event.kind}:${event.pubkey}:${dTag}`;
-}
-
 /**
  * Counts engagement (replies, reposts, quotes, reactions, zaps) for a given event.
  * For addressable events (kinds 30000-39999 + 0, 3), uses NIP-85 kind 30384 (addr stats).
@@ -325,7 +376,7 @@ function getAddrString(event: NostrEvent): string | undefined {
  * the underlying NIP-85 query data via useMemo.
  */
 export function useEventStats(eventId: string | undefined, event?: NostrEvent) {
-  const addr = event ? getAddrString(event) : undefined;
+  const addr = event ? getNip85Addr(event) : undefined;
   const nip85 = useNip85EventStats(addr ? undefined : eventId);
   const nip85Addr = useNip85AddrStats(addr);
 
