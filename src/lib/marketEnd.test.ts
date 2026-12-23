@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 
 import {
   defaultMarketEndDay,
+  formatMarketEndLines,
+  formatMarketEndLocal,
   formatMarketEndUtc,
   marketEndDateValue,
   marketEndOfDayUtc,
@@ -39,6 +41,27 @@ describe('market end-of-day rule (UTC, inclusive)', () => {
   it('defaults to exactly 30 UTC days ahead', () => {
     const now = Date.UTC(2026, 11, 5, 18, 30, 0);
     expect(defaultMarketEndDay(30, now)).toBe('2027-01-04');
+  });
+});
+
+describe('UTC + local display lines', () => {
+  const end = marketEndOfDayUtc('2026-12-14')!;
+
+  it('renders the UTC line unchanged and the local line in the viewer zone', () => {
+    const lines = formatMarketEndLines(end, { timeZone: 'America/New_York' });
+    expect(lines).not.toBeNull();
+    expect(lines!.utc).toBe('Dec 14, 2026, 23:59:59 UTC');
+    expect(lines!.local).toBe(formatMarketEndLocal(end, 'America/New_York'));
+    expect(lines!.local).toContain('18:59:59');
+    expect(lines!.local).toContain('EST');
+    expect(lines!.sameAsUtc).toBe(false);
+  });
+
+  it('marks a UTC viewer as same-as-UTC and rejects invalid instants', () => {
+    const utc = formatMarketEndLines(end, { timeZone: 'UTC' });
+    expect(utc!.sameAsUtc).toBe(true);
+    expect(formatMarketEndLines(0)).toBeNull();
+    expect(formatMarketEndLocal(0)).toBe('No end date');
   });
 });
 

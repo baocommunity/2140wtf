@@ -98,3 +98,51 @@ export function formatMarketEndUtc(endTimeSec: number): string {
   });
   return `${formatted} UTC`;
 }
+
+/**
+ * Same instant rendered for the viewer's zone (UTC stays the contract; this is
+ * the convenience line below it). Locale is `en-US` like the UTC label so the
+ * two lines differ only by zone.
+ */
+export function formatMarketEndLocal(
+  endTimeSec: number,
+  timeZone?: string,
+  locale = 'en-US',
+): string {
+  if (!Number.isFinite(endTimeSec) || endTimeSec <= 0) return 'No end date';
+  const local = new Date(endTimeSec * 1000).toLocaleString(locale, {
+    timeZone: timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone,
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+    timeZoneName: 'short',
+  });
+  return local;
+}
+
+export interface MarketEndLines {
+  /** e.g. "Dec 14, 2026, 23:59:59 UTC" */
+  utc: string;
+  /** e.g. "Dec 14, 2026, 18:59:59 EST" */
+  local: string;
+  sameAsUtc: boolean;
+}
+
+/**
+ * Both lines for a close time: UTC first, the viewer's local time below.
+ * Returns null for an unset/invalid instant (callers render their own
+ * placeholder, or use MarketEndTime).
+ */
+export function formatMarketEndLines(
+  endTimeSec: number,
+  opts: { locale?: string; timeZone?: string } = {},
+): MarketEndLines | null {
+  if (!Number.isFinite(endTimeSec) || endTimeSec <= 0) return null;
+  const utc = formatMarketEndUtc(endTimeSec);
+  const local = formatMarketEndLocal(endTimeSec, opts.timeZone, opts.locale);
+  return { utc, local, sameAsUtc: local === utc };
+}
