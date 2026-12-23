@@ -1,5 +1,5 @@
 import { isAllowedRelayUrl } from './sanitizeUrl';
-import { isFipsHost } from './meshAddress';
+import { isFipsHost, isMeshRelayUrl } from './meshAddress';
 
 /**
  * Platform (build-time pinned) configuration for the ₿AO chat (Concord V2)
@@ -54,15 +54,23 @@ export function relayToHttpUrl(relayUrl: string): string {
 
 /** Relay URL → path segment for chat deep links. */
 export function relayToRouteParam(relayUrl: string): string {
+  // An explicit wss:// mesh relay is a TLS terminator: bare mesh hosts
+  // normalise to ws://, so keep the scheme marker for this case.
+  if (/^wss:\/\//i.test(relayUrl) && isMeshRelayUrl(relayUrl)) {
+    return encodeURIComponent(relayUrl.replace(/^wss:\/\//i, "wss:"));
+  }
   return encodeURIComponent(relayUrl.replace(/^wss?:\/\//i, (m) => (m.toLowerCase() === "ws://" ? "ws:" : "")));
 }
 
-/** Path segment → relay URL. `relay.internal` ⇒ wss, `ws:host` ⇒ ws. */
+/** Path segment → relay URL. `relay.internal` ⇒ wss, `ws:host` ⇒ ws, `wss:host` ⇒ wss. */
 export function routeParamToRelay(param: string): string | undefined {
   try {
     const decoded = decodeURIComponent(param);
     if (decoded.startsWith("ws:")) {
       return normalizeRelayUrl(`ws://${decoded.slice(3)}`);
+    }
+    if (decoded.startsWith("wss:")) {
+      return normalizeRelayUrl(`wss://${decoded.slice(4)}`);
     }
     return normalizeRelayUrl(decoded);
   } catch {
