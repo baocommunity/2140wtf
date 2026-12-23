@@ -19,7 +19,7 @@ import { openUrl } from '@/lib/downloadFile';
 import { baoMarketWebUrl, getBaoNetwork } from '@/lib/baoNetwork';
 import { baoMarketNetwork } from '@/lib/baoRelayMarkets';
 import { marketStatusLabel } from '@/lib/baoMarketState';
-import { formatMarketEndUtc } from '@/lib/marketEnd';
+import { MarketEndTime } from '@/components/MarketEndTime';
 import type { BaoMarket } from '@/lib/baoMarketParser';
 
 function formatDate(timestamp: number): string {
@@ -117,7 +117,7 @@ export function BaoMarketDetailDialog({
           <div className="grid grid-cols-2 gap-3 text-sm">
             <div>
               <span className="text-muted-foreground block">Ends</span>
-              <span>{formatMarketEndUtc(market.endTime)}</span>
+              <span><MarketEndTime tsSec={market.endTime} /></span>
             </div>
             <div>
               <span className="text-muted-foreground block">Created</span>

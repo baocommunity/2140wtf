@@ -7,6 +7,7 @@ import { useBaoMarketPriceHistory, type PriceHistoryRange } from '@/hooks/useBao
 import { useBaoSmjHistory } from '@/hooks/useBaoSmjHistory';
 import { Skeleton } from '@/components/ui/skeleton';
 import { cn } from '@/lib/utils';
+import { MarketEndTime } from '@/components/MarketEndTime';
 import { hslStringToHex } from '@/lib/colorUtils';
 import { buildSyntheticPoolHistory, normalizeBaoPriceHistory } from '@/lib/baoChartData';
 import type { BaoMarket } from '@/lib/baoMarketParser';
@@ -58,21 +59,6 @@ function getOutcomeColor(outcome: BaoMarket['outcomes'][number], index: number):
   if (normalized === 'yes') return '#3b82f6';
   if (normalized === 'no') return '#f59e0b';
   return OUTCOME_COLORS[index % OUTCOME_COLORS.length];
-}
-
-function formatTimeLeft(endTime: number): string {
-  if (!Number.isFinite(endTime)) return 'Ended';
-  const now = Date.now();
-  const diff = endTime * 1000 - now;
-  if (diff <= 0) return 'Ended';
-
-  const days = Math.floor(diff / (1000 * 60 * 60 * 24));
-  const hours = Math.floor((diff % (1000 * 60 * 60 * 24)) / (1000 * 60 * 60));
-
-  if (days > 30) return `${Math.floor(days / 30)}mo left`;
-  if (days > 0) return `${days}d ${hours}h left`;
-  if (hours > 0) return `${hours}h left`;
-  return 'Ending soon';
 }
 
 function computeOutcomeData(
@@ -483,7 +469,7 @@ export function BaoMarketChart({ market, className }: BaoMarketChartProps) {
             )}
           </div>
           <div className="text-right text-[11px] sm:text-sm text-muted-foreground">
-            {market.endTime && <div>{formatTimeLeft(market.endTime)}</div>}
+            {market.endTime ? <div><MarketEndTime tsSec={market.endTime} /></div> : null}
           </div>
         </div>
 

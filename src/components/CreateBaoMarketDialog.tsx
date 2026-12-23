@@ -30,7 +30,7 @@ import { getBaoNetwork } from '@/lib/baoNetwork';
 import {
   MARKET_END_TIME_OF_DAY,
   defaultMarketEndDay,
-  formatMarketEndUtc,
+  formatMarketEndLines,
   marketEndOfDayUtc,
 } from '@/lib/marketEnd';
 
@@ -247,9 +247,14 @@ export function CreateBaoMarketDialog({ open, onOpenChange, onCreated }: CreateB
             The whole selected day is included — it closes at{' '}
             <span className="font-medium text-foreground">
               {marketEndOfDayUtc(endDate)
-                ? formatMarketEndUtc(marketEndOfDayUtc(endDate)!)
+                ? formatMarketEndLines(marketEndOfDayUtc(endDate)!)?.utc
                 : `— (${MARKET_END_TIME_OF_DAY} UTC)`}
             </span>
+            {marketEndOfDayUtc(endDate) && (
+              <span className="block text-[11px] opacity-70" data-testid="market-end-local">
+                Local {formatMarketEndLines(marketEndOfDayUtc(endDate)!)?.local}
+              </span>
+            )}
             .
           </p>
 

@@ -37,7 +37,7 @@ import { CreateBaoMarketDialog } from "@/components/CreateBaoMarketDialog";
 import { MyTradesSection } from "@/components/MyTradesSection";
 import { cn } from "@/lib/utils";
 import { isAgenticMarketCategory, isPickerMarketCategory, marketRowCategory } from "@/lib/marketCategories";
-import { formatMarketEndUtc } from "@/lib/marketEnd";
+import { MarketEndTime } from "@/components/MarketEndTime";
 import { openUrl } from "@/lib/downloadFile";
 import { mergeApiAndRelayMarkets, type RelayMergedMarket } from "@/lib/baoRelayMarkets";
 import { getBaoNetwork, setBaoNetwork } from "@/lib/baoNetwork";
@@ -240,7 +240,7 @@ const MarketCard = memo(function MarketCard({
           </span>
           <span className="tabular-nums">
             {market.endTime > 0
-              ? `${open ? 'Ends' : 'Ended'} ${formatMarketEndUtc(market.endTime)}`
+              ? <MarketEndTime tsSec={market.endTime} prefix={open ? 'Ends' : 'Ended'} />
               : 'No end date'}
           </span>
         </div>
